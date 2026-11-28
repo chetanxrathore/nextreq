@@ -65,6 +65,7 @@ python/nextreq/       the public Python API
   downloads.py        bookkeeping for download(): .part files, Range / If-Range
   parsing.py          typed JSON parsing (Pydantic, dataclasses, msgspec)
   testing.py          MockTransport, ASGI and WSGI transports
+  recording.py        Cassette: record real exchanges once, replay them in tests
   otel.py             OpenTelemetry hooks
   exceptions.py       the NextReqError hierarchy
   _nextreq.pyi        type stubs for the Rust extension

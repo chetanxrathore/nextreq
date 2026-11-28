@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.6.0 - 2026-11-28
+
+### Added
+
+- **Record and replay for tests.** `Cassette("tests/cassettes/x.json")` records real
+  exchanges to a JSON file on the first run and answers from it afterwards.
+  - `with Cassette(path):` covers every client that uses the network inside the
+    block, including `nextreq.get()`, so the code under test needs no change.
+    `Client(cassette=path)` and `AsyncClient(cassette=path)` cover one client.
+  - Modes `"once"` (default), `"replay"`, `"record"` and `"append"`. A request that
+    is not recorded raises `CassetteMiss`, an `AssertionError`.
+  - Matching on any of `"method"`, `"url"`, `"path"`, `"query"` and `"body"`. Each
+    recording is replayed once, in order, unless `allow_repeats=True`.
+  - `Authorization`, cookies and API-key headers are written as `REDACTED`.
+    `redact_headers`, `redact_query` and `before_record` control what is kept.
+  - A replay runs the whole client pipeline (redirects, cookies, auth, retries, the
+    cache) and does not wait for a rate limit or between replayed retries.
+  - `cassette.played`, `cassette.recorded`, `cassette.interactions` and
+    `cassette.assert_all_played()`.
+- **`Response.from_cassette`**: `True` when a cassette replayed the response.
+
 ## 0.5.0 - 2026-11-28
 
 ### Added

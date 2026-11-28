@@ -256,9 +256,27 @@ def _static_only(engine: HttpClient, stream: ResponseStream, ws: WebSocket) -> N
     assert_type(cache.path, str | None)
     cache.delete(URL("https://example.com"))
 
+    # Record and replay.
+    tape = nextreq.Cassette(
+        pathlib.Path("tape.json"),
+        mode="append",
+        match=("method", "url", "body"),
+        redact_headers=["x-tenant"],
+        before_record=lambda interaction: None if interaction["request"]["body"] else interaction,
+    )
+    assert_type(Client(cassette=tape).cassette, nextreq.Cassette | None)
+    assert_type(AsyncClient(cassette="tape.json").cassette, nextreq.Cassette | None)
+    assert_type(Client().get("https://example.com").from_cassette, bool)
+    assert_type((tape.played, tape.recorded, len(tape)), tuple[int, int, int])
+    assert_type(tape.interactions, list[dict[str, Any]])
+    with tape as entered:
+        assert_type(entered, nextreq.Cassette)
+
     # Each of these must be a type error.
     Client(rate_limit="fast")  # type: ignore[arg-type]
     Client(cache=5.0)  # type: ignore[arg-type]
+    Client(cassette=5)  # type: ignore[arg-type]
+    nextreq.Cassette("tape.json", mode="rewind")  # type: ignore[arg-type]
     nextreq.Cache(max_size="1GB")  # type: ignore[arg-type]
     Client().paginate("https://example.com", max_pages="all")  # type: ignore[arg-type]
     nextreq.get("https://example.com", nonsense=True)  # type: ignore[call-overload]

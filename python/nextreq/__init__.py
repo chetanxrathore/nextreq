@@ -77,6 +77,7 @@ from .exceptions import (
 )
 from .limits import RateLimit
 from .models import URL, Cookies, Elapsed, Headers, Request, RequestStream, Response, SSEEvent
+from .recording import Cassette, CassetteMiss
 from .testing import ASGITransport, MockRouteNotFound, MockTransport, WSGITransport
 
 __version__: str = _nextreq.__version__
@@ -97,6 +98,8 @@ __all__ = [
     "BasicAuth",
     "BearerAuth",
     "Cache",
+    "Cassette",
+    "CassetteMiss",
     "Client",
     "ClientClosed",
     "ConnectError",

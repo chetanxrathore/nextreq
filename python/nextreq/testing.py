@@ -30,12 +30,15 @@ from urllib.parse import parse_qsl, unquote, unquote_to_bytes
 
 from .exceptions import NextReqError
 from .models import UPLOAD_CHUNK_SIZE, Headers, HeaderTypes, Request, Response, SSEEvent
+from .recording import Cassette, CassetteMiss
 
 if TYPE_CHECKING:
     from typing_extensions import Self
 
 __all__ = [
     "ASGITransport",
+    "Cassette",
+    "CassetteMiss",
     "MockCall",
     "MockRoute",
     "MockRouteNotFound",

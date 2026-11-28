@@ -1376,6 +1376,7 @@ class Response:
         "_text",
         "_timings",
         "from_cache",
+        "from_cassette",
         "headers",
         "history",
         "http_version",
@@ -1406,6 +1407,8 @@ class Response:
         """``True`` when a :class:`~nextreq.Cache` supplied the body instead of the
         server: a stored response that was still fresh, or one the server
         confirmed with a ``304``."""
+        self.from_cassette: bool = False
+        """``True`` when a :class:`~nextreq.Cassette` replayed this response."""
         self._handle: ResponseStream | None = None
         self._stream: Iterable[bytes] | AsyncIterable[bytes] | None = None
         self._stream_consumed: bool = False
@@ -1447,6 +1450,7 @@ class Response:
         self.history = []
         self.retry_count = 0
         self.from_cache = False
+        self.from_cassette = False
         self._stream = None
         self._stream_consumed = False
         self._exhausted = False

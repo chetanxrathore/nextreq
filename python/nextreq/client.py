@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypedDict, Type
 from urllib.parse import unquote_plus
 
 from . import _nextreq
+from . import recording as _recording
 from ._nextreq import (
     HttpClient,
     LoopBridge,
@@ -83,6 +84,7 @@ from .models import (
     merge_query,
 )
 from .parsing import parse_response
+from .recording import Cassette, CassetteTypes, coerce_cassette
 
 if TYPE_CHECKING:
     from typing_extensions import Self, Unpack
@@ -571,6 +573,7 @@ class _BaseClient:
         retries: RetryTypes,
         rate_limit: RateLimitTypes,
         cache: CacheTypes,
+        cassette: CassetteTypes,
         on_request: Any,
         on_response: Any,
         on_error: Any,
@@ -598,6 +601,7 @@ class _BaseClient:
         self._retry = _coerce_retry(retries)
         self._rate_limit = coerce_rate_limit(rate_limit)
         self._cache, self._owns_cache = coerce_cache(cache)
+        self._cassette = coerce_cassette(cassette)
         self._on_request: list[Any] = _as_hook_list(on_request)
         self._on_response: list[Any] = _as_hook_list(on_response)
         self._on_error: list[Any] = _as_hook_list(on_error)
@@ -642,6 +646,11 @@ class _BaseClient:
     def cache(self) -> Cache | None:
         """The :class:`Cache` this client stores responses in, if any."""
         return self._cache
+
+    @property
+    def cassette(self) -> Cassette | None:
+        """The :class:`Cassette` this client records to or replays from, if any."""
+        return self._cassette
 
     @property
     def is_closed(self) -> bool:
@@ -1098,6 +1107,9 @@ class Client(_BaseClient):
         cache: ``True`` to reuse responses as their ``Cache-Control`` headers
             allow (kept in memory), a file path to keep them on disk, or a
             :class:`Cache`. Default: no cache.
+        cassette: a file path or a :class:`Cassette`, for tests: exchanges
+            are recorded to the file on the first run and replayed from it
+            afterwards, without a network.
         on_request / on_response / on_error: hooks (a callable or a list).
         transport: a custom :class:`Transport` (e.g. ``MockTransport``).
         app: a WSGI application to call in-process instead of the network.
@@ -1129,6 +1141,7 @@ class Client(_BaseClient):
         uds: str | os.PathLike[str] | None = None,
         rate_limit: RateLimitTypes = None,
         cache: CacheTypes = None,
+        cassette: CassetteTypes = None,
         on_request: RequestHook | Iterable[RequestHook] | None = None,
         on_response: ResponseHook | Iterable[ResponseHook] | None = None,
         on_error: ErrorHook | Iterable[ErrorHook] | None = None,
@@ -1156,6 +1169,7 @@ class Client(_BaseClient):
             retries=retries,
             rate_limit=rate_limit,
             cache=cache,
+            cassette=cassette,
             on_request=on_request,
             on_response=on_response,
             on_error=on_error,
@@ -1188,7 +1202,14 @@ class Client(_BaseClient):
         """One request/response exchange, with cookies and hooks applied."""
         limit = self._rate_limit
         cache = self._cache
-        if limit is not None and cache is None:
+        raw = self._raw
+        tape = self._cassette
+        if tape is None and raw is not None:
+            tape = _recording.active  # switched on by a `with Cassette(...)` block
+        # A response from the cache or from a cassette uses up no rate-limit
+        # slot, so with either of them the wait comes after the lookup.
+        deferred = cache is not None or tape is not None
+        if limit is not None and not deferred:
             wait = limit.reserve()
             if wait > 0:
                 _sleep(wait)
@@ -1199,44 +1220,52 @@ class Client(_BaseClient):
                 hook(request)
         plan = None
         if cache is not None:
-            # After the hooks, so that the cache sees the request as it is sent;
-            # before the rate limit, which a stored response does not use up.
+            # After the hooks, so that the cache sees the request as it is sent.
             plan = cache._plan(request)
             if plan is not None and plan.response is not None:
                 return self._deliver(plan.response)
-            if limit is not None:
-                wait = limit.reserve()
-                if wait > 0:
-                    _sleep(wait)
         try:
-            raw = self._raw
-            if raw is not None:
-                body_stream = request.stream
-                response = Response._from_raw(
-                    raw.send(
-                        request.method,
-                        request.url._url,
-                        request.headers._list,
-                        (request.content or None) if body_stream is None else body_stream.open(),
-                        request.timeout,  # type: ignore[arg-type]
-                        stream,
-                    ),
-                    request,
-                )
+            replayed = tape._play(request) if tape is not None else None
+            if replayed is not None:
+                response = replayed
             else:
-                assert self._transport is not None
-                started = time.perf_counter()
-                if request.stream is not None and not getattr(
-                    self._transport, "streams_requests", False
-                ):
-                    request.read()  # this transport takes the body in one piece
-                response = self._transport.handle_request(request)
-                if response.request is None:
-                    response.request = request
-                if not stream:
-                    response.read()
-                if response._timings is None:
-                    response._timings = (time.perf_counter() - started, None, None, None, None)
+                if deferred and limit is not None:
+                    wait = limit.reserve()
+                    if wait > 0:
+                        _sleep(wait)
+                if raw is not None:
+                    body_stream = request.stream
+                    response = Response._from_raw(
+                        raw.send(
+                            request.method,
+                            request.url._url,
+                            request.headers._list,
+                            (request.content or None)
+                            if body_stream is None
+                            else body_stream.open(),
+                            request.timeout,  # type: ignore[arg-type]
+                            stream,
+                        ),
+                        request,
+                    )
+                else:
+                    assert self._transport is not None
+                    started = time.perf_counter()
+                    if request.stream is not None and not getattr(
+                        self._transport, "streams_requests", False
+                    ):
+                        request.read()  # this transport takes the body in one piece
+                    response = self._transport.handle_request(request)
+                    if response.request is None:
+                        response.request = request
+                    if not stream:
+                        response.read()
+                    if response._timings is None:
+                        response._timings = (time.perf_counter() - started, None, None, None, None)
+                if tape is not None:
+                    if stream:
+                        response.read()  # a recording needs the whole body
+                    tape._record(request, response)
         except Exception as exc:
             if isinstance(exc, NextReqError) and exc.request is None:
                 exc.request = request
@@ -1332,6 +1361,8 @@ class Client(_BaseClient):
                     response.retry_count = attempt
                     return response
                 delay = policy.delay(attempt + 1, response.headers.get("retry-after"))
+                if response.from_cassette:
+                    delay = 0.0  # a replayed answer: there is no server to give time to
                 response.close()
             attempt += 1
             if delay > 0:
@@ -1736,6 +1767,8 @@ class Client(_BaseClient):
             closer()
         if self._cache is not None and self._owns_cache:
             self._cache.close()
+        if self._cassette is not None:
+            self._cassette.save()
 
     def __enter__(self) -> Self:
         return self
@@ -1798,6 +1831,7 @@ class AsyncClient(_BaseClient):
         uds: str | os.PathLike[str] | None = None,
         rate_limit: RateLimitTypes = None,
         cache: CacheTypes = None,
+        cassette: CassetteTypes = None,
         on_request: RequestHook | Iterable[RequestHook] | None = None,
         on_response: ResponseHook | Iterable[ResponseHook] | None = None,
         on_error: ErrorHook | Iterable[ErrorHook] | None = None,
@@ -1825,6 +1859,7 @@ class AsyncClient(_BaseClient):
             retries=retries,
             rate_limit=rate_limit,
             cache=cache,
+            cassette=cassette,
             on_request=on_request,
             on_response=on_response,
             on_error=on_error,
@@ -1864,7 +1899,14 @@ class AsyncClient(_BaseClient):
         """One request/response exchange, with cookies and hooks applied."""
         limit = self._rate_limit
         cache = self._cache
-        if limit is not None and cache is None:
+        raw = self._raw
+        tape = self._cassette
+        if tape is None and raw is not None:
+            tape = _recording.active  # switched on by a `with Cassette(...)` block
+        # A response from the cache or from a cassette uses up no rate-limit
+        # slot, so with either of them the wait comes after the lookup.
+        deferred = cache is not None or tape is not None
+        if limit is not None and not deferred:
             wait = limit.reserve()
             if wait > 0:
                 await _asleep(wait)
@@ -1877,59 +1919,65 @@ class AsyncClient(_BaseClient):
                     await pending
         plan = None
         if cache is not None:
-            # After the hooks, so that the cache sees the request as it is sent;
-            # before the rate limit, which a stored response does not use up.
+            # After the hooks, so that the cache sees the request as it is sent.
             plan = cache._plan(request)
             if plan is not None and plan.response is not None:
                 return await self._deliver(plan.response)
-            if limit is not None:
-                wait = limit.reserve()
-                if wait > 0:
-                    await _asleep(wait)
         try:
-            raw = self._raw
-            if raw is not None:
-                loop = _get_running_loop()
-                if loop is not self._loop:
-                    self._bind_loop(loop)
-                future = loop.create_future()
-                body_stream = request.stream
-                if body_stream is None:
-                    task = raw.send_async(
-                        self._bridge,  # type: ignore[arg-type]
-                        future,
-                        request.method,
-                        request.url._url,
-                        request.headers._list,
-                        request.content or None,
-                        request.timeout,  # type: ignore[arg-type]
-                        stream,
-                    )
-                    try:
-                        response = Response._from_raw(await future, request)
-                    except BaseException:
-                        # Cancelled (or failed): stop the in-flight request so its
-                        # connection slot is released immediately.
-                        task.abort()
-                        raise
-                else:
-                    response = await self._exchange_streamed(
-                        raw, loop, future, request, body_stream, stream
-                    )
+            replayed = tape._play(request) if tape is not None else None
+            if replayed is not None:
+                response = replayed
             else:
-                assert self._transport is not None
-                started = time.perf_counter()
-                if request.stream is not None and not getattr(
-                    self._transport, "streams_requests", False
-                ):
-                    await request.aread()  # this transport takes the body in one piece
-                response = await self._transport.handle_async_request(request)
-                if response.request is None:
-                    response.request = request
-                if not stream:
-                    await response.aread()
-                if response._timings is None:
-                    response._timings = (time.perf_counter() - started, None, None, None, None)
+                if deferred and limit is not None:
+                    wait = limit.reserve()
+                    if wait > 0:
+                        await _asleep(wait)
+                if raw is not None:
+                    loop = _get_running_loop()
+                    if loop is not self._loop:
+                        self._bind_loop(loop)
+                    future = loop.create_future()
+                    body_stream = request.stream
+                    if body_stream is None:
+                        task = raw.send_async(
+                            self._bridge,  # type: ignore[arg-type]
+                            future,
+                            request.method,
+                            request.url._url,
+                            request.headers._list,
+                            request.content or None,
+                            request.timeout,  # type: ignore[arg-type]
+                            stream,
+                        )
+                        try:
+                            response = Response._from_raw(await future, request)
+                        except BaseException:
+                            # Cancelled (or failed): stop the in-flight request so its
+                            # connection slot is released immediately.
+                            task.abort()
+                            raise
+                    else:
+                        response = await self._exchange_streamed(
+                            raw, loop, future, request, body_stream, stream
+                        )
+                else:
+                    assert self._transport is not None
+                    started = time.perf_counter()
+                    if request.stream is not None and not getattr(
+                        self._transport, "streams_requests", False
+                    ):
+                        await request.aread()  # this transport takes the body in one piece
+                    response = await self._transport.handle_async_request(request)
+                    if response.request is None:
+                        response.request = request
+                    if not stream:
+                        await response.aread()
+                    if response._timings is None:
+                        response._timings = (time.perf_counter() - started, None, None, None, None)
+                if tape is not None:
+                    if stream:
+                        await response.aread()  # a recording needs the whole body
+                    tape._record(request, response)
         except Exception as exc:
             if isinstance(exc, NextReqError) and exc.request is None:
                 exc.request = request
@@ -2075,6 +2123,8 @@ class AsyncClient(_BaseClient):
                     response.retry_count = attempt
                     return response
                 delay = policy.delay(attempt + 1, response.headers.get("retry-after"))
+                if response.from_cassette:
+                    delay = 0.0  # a replayed answer: there is no server to give time to
                 await response.aclose()
             attempt += 1
             if delay > 0:
@@ -2535,6 +2585,8 @@ class AsyncClient(_BaseClient):
             await closer()
         if self._cache is not None and self._owns_cache:
             self._cache.close()
+        if self._cassette is not None:
+            self._cassette.save()
 
     async def __aenter__(self) -> Self:
         return self

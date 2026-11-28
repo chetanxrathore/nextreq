@@ -472,6 +472,43 @@ A WSGI application can also be driven from `AsyncClient`
 of its own for as long as the response is open. `MockTransport` reads a streamed upload
 into `request.content`, so matchers and handlers can look at it.
 
+### Record and replay
+
+Test against a real API without calling it on every run. The first run sends the
+requests and writes the exchanges to a JSON file; later runs answer from the file.
+
+```python
+with nextreq.Cassette("tests/cassettes/sync_users.json"):
+    sync_users()        # your code, with its own clients, unchanged
+
+client = nextreq.Client(cassette="tests/cassettes/users.json")   # or for one client
+```
+
+- Commit the file with the tests. A request that is not in it raises `CassetteMiss`,
+  which fails the test like an assertion, so nothing reaches the network by accident.
+- Every exchange is recorded on its own, so a replay runs redirects, cookies, auth
+  and retries again. It does not wait for a rate limit or between replayed retries.
+- `Authorization`, cookies and API-key headers are written as `REDACTED`.
+  `redact_headers=` and `redact_query=` change what is hidden, and `before_record=`
+  can edit or drop an exchange, for example to remove a secret from a body.
+- Requests match on method and URL. `match=("method", "url", "body")` tells apart
+  several `POST`s to one URL; `"path"` and `"query"` are there for volatile URLs.
+- `mode="once"` (the default) records only when the file does not exist. `"replay"`
+  never records (use it in CI), `"record"` starts the file again, and `"append"`
+  records what is missing.
+
+As a pytest fixture, with one file per test:
+
+```python
+@pytest.fixture
+def cassette(request):
+    with nextreq.Cassette(f"tests/cassettes/{request.node.name}.json") as tape:
+        yield tape
+```
+
+`response.from_cassette` tells a replayed response from a live one, and
+`cassette.assert_all_played()` checks that everything recorded was asked for.
+
 ### Hooks, timings and OpenTelemetry
 
 ```python
@@ -598,6 +635,7 @@ dominates and the gaps narrow. What stays is the lower CPU cost per request.
 | Resumable downloads to a file | ✅ | — | — | — |
 | Unix domain sockets | ✅ | extra package | ✅ | ✅ |
 | Mock transport built in | ✅ | extra package | ✅ basic | extra package |
+| Record and replay real traffic | ✅ | extra package | extra package | extra package |
 | In-process ASGI / WSGI | ✅ / ✅ | — | ✅ / ✅ | — |
 | Per-phase timings | ✅ | total only | total only | via tracing hooks |
 | OpenTelemetry hooks | ✅ built in | separate instrumentation | separate instrumentation | separate instrumentation |
@@ -726,6 +764,9 @@ Known gaps, in rough priority order:
   used in the child, and forking while another thread is in the middle of a request
   is not supported (CPython itself warns about forking a multi-threaded process).
 - **The Public Suffix List is compiled in**, so it is as fresh as the release.
+- **Cassettes record HTTP exchanges only**, not WebSockets. While recording, a
+  streamed response is read to its end before it is handed out, so an endless stream
+  (a live SSE feed) cannot be recorded. Response bodies are written as they are.
 - **The cache stores complete bodies only.** A response read with `stream()` is served
   from the cache if it is there, but is not put there. `stale-while-revalidate` is not
   implemented, and several identical requests sent at the same moment each go to the

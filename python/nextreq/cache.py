@@ -856,6 +856,8 @@ class Cache:
         response.headers = Headers._from_raw(headers)
         response.from_cache = True
         if network is not None:
+            response.from_cassette = network.from_cassette
+        if network is not None:
             response._timings = network._timings
         elif started is not None:
             response._timings = (time.perf_counter() - started, None, None, None, None)
