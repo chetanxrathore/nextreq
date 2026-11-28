@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import pathlib
 import select
 import signal
 import sys
@@ -99,6 +100,25 @@ def test_async_client_and_streaming_work_in_the_child(server: LiveServer) -> Non
         return asyncio.run(main())
 
     assert _run_in_forked_child(child) == "10 True echo:forked"
+
+
+def test_cache_file_opened_before_fork_works_in_the_child(
+    server: LiveServer, tmp_path: pathlib.Path
+) -> None:
+    with nextreq.Client(base_url=server.url, cache=tmp_path / "http.db") as client:
+        assert not client.get("/document?max_age=60").from_cache
+
+        def child() -> str:
+            # The parent's SQLite connection must not be used here.
+            stored = client.get("/document?max_age=60", timeout=10)
+            fetched = client.get("/document?max_age=30", timeout=10)
+            return f"{stored.from_cache} {fetched.from_cache}"
+
+        assert _run_in_forked_child(child) == "True False"
+        # Both processes keep using the one file.
+        assert client.get("/document?max_age=60").from_cache
+        assert client.get("/document?max_age=30").from_cache
+        assert len(server.document_requests) == 2
 
 
 def test_grandchild_processes_work_too(server: LiveServer) -> None:

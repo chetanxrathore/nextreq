@@ -61,6 +61,7 @@ python/nextreq/       the public Python API
   client.py           Client, AsyncClient, module-level helpers, gather()
   models.py           Request, Response, Headers, URL, Cookies
   limits.py           RateLimit (client-side rate limiting)
+  cache.py            Cache: the HTTP cache (RFC 9111), in memory or in SQLite
   downloads.py        bookkeeping for download(): .part files, Range / If-Range
   parsing.py          typed JSON parsing (Pydantic, dataclasses, msgspec)
   testing.py          MockTransport, ASGI and WSGI transports

@@ -88,6 +88,10 @@ class LiveServer:
         #: of every request for it.
         self.file_version = "1"
         self.file_requests: list[dict[str, str]] = []
+        #: Caching: the version of the cacheable document, and the headers of
+        #: every request for it.
+        self.document_version = 1
+        self.document_requests: list[dict[str, str]] = []
         #: Path of the Unix domain socket the server also listens on.
         self.uds: str | None = None
         self._uds_dir: str | None = None
@@ -146,6 +150,8 @@ class LiveServer:
         self.request_count = 0
         self.file_version = "1"
         self.file_requests.clear()
+        self.document_version = 1
+        self.document_requests.clear()
 
     # -- application ------------------------------------------------------
 
@@ -195,6 +201,7 @@ class LiveServer:
         r.add_get("/pages", self.pages)
         r.add_get("/cursor", self.cursor)
         r.add_get("/ndjson", self.ndjson)
+        r.add_route("*", "/document", self.document)
         return app
 
     async def json_(self, request: web.Request) -> web.Response:
@@ -263,6 +270,36 @@ class LiveServer:
             await response.write(payload[offset : offset + 16384])
         await response.write_eof()
         return response
+
+    # -- caching ----------------------------------------------------------
+
+    async def document(self, request: web.Request) -> web.Response:
+        """A cacheable document with an ``ETag``.
+
+        Query: ``max_age`` for ``Cache-Control``; ``vary`` for ``Vary``;
+        ``fail`` to answer 503. A matching ``If-None-Match`` is answered with
+        304. Any other method than ``GET`` publishes a new version.
+        """
+        query = request.query
+        self.document_requests.append({k.lower(): v for k, v in request.headers.items()})
+        if request.method != "GET":
+            self.document_version += 1
+            return web.json_response({"version": self.document_version})
+        if "fail" in query:
+            return web.Response(status=503)
+        etag = f'"v{self.document_version}"'
+        headers = {"ETag": etag}
+        if "max_age" in query:
+            headers["Cache-Control"] = f"max-age={query['max_age']}"
+        if "vary" in query:
+            headers["Vary"] = query["vary"]
+        if request.headers.get("If-None-Match") == etag:
+            return web.Response(status=304, headers=headers)
+        body = {
+            "version": self.document_version,
+            "language": request.headers.get("Accept-Language"),
+        }
+        return web.json_response(body, headers=headers)
 
     # -- pagination and JSON Lines ----------------------------------------
 

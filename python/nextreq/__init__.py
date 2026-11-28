@@ -21,6 +21,7 @@ import os as _os
 
 from . import _nextreq
 from ._nextreq import HTTP3_ENABLED, RetryPolicy, Timeout, parse_retry_after
+from .cache import Cache
 from .client import (
     AsyncClient,
     AsyncTransport,
@@ -95,6 +96,7 @@ __all__ = [
     "Auth",
     "BasicAuth",
     "BearerAuth",
+    "Cache",
     "Client",
     "ClientClosed",
     "ConnectError",

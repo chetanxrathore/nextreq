@@ -245,8 +245,21 @@ def _static_only(engine: HttpClient, stream: ResponseStream, ws: WebSocket) -> N
     assert_type(Client(rate_limit=10, uds="/tmp/app.sock").rate_limit, nextreq.RateLimit | None)
     assert_type(nextreq.RateLimit(600, per=60, burst=5).reserve(), float)
 
+    # The cache.
+    cache = nextreq.Cache("http.db", max_size=1 << 20, default_ttl=300, stale_if_error=60.0)
+    assert_type(Client(cache=cache).cache, nextreq.Cache | None)
+    assert_type(Client(cache=True).get("https://example.com").from_cache, bool)
+    assert_type(AsyncClient(cache=pathlib.Path("http.db")).cache, nextreq.Cache | None)
+    assert_type(
+        (cache.hits, cache.misses, cache.revalidations, len(cache)), tuple[int, int, int, int]
+    )
+    assert_type(cache.path, str | None)
+    cache.delete(URL("https://example.com"))
+
     # Each of these must be a type error.
     Client(rate_limit="fast")  # type: ignore[arg-type]
+    Client(cache=5.0)  # type: ignore[arg-type]
+    nextreq.Cache(max_size="1GB")  # type: ignore[arg-type]
     Client().paginate("https://example.com", max_pages="all")  # type: ignore[arg-type]
     nextreq.get("https://example.com", nonsense=True)  # type: ignore[call-overload]
     nextreq.get(42)  # type: ignore[call-overload]

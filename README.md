@@ -337,6 +337,49 @@ be given to several clients, sync or async, in any number of threads, and they t
 share one budget. The wait is not part of the request's timeout, and WebSocket
 handshakes are not counted.
 
+### Caching
+
+```python
+client = nextreq.Client(cache=True)                     # in memory
+client = nextreq.Client(cache="~/.cache/myapp/http.db") # in a file, kept between runs
+
+response = client.get("https://api.github.com/repos/python/cpython")
+response = client.get("https://api.github.com/repos/python/cpython")
+response.from_cache        # True
+```
+
+The cache follows the HTTP caching rules (RFC 9111), the way a browser does, so it
+needs no configuration per endpoint:
+
+- A response is reused for as long as its `Cache-Control: max-age` or `Expires` says.
+- After that, it is checked with the server (`If-None-Match` with its `ETag`, or
+  `If-Modified-Since`). A `304 Not Modified` answer carries no body, and some APIs
+  (GitHub's, for one) do not count it against the rate limit.
+- `Vary` keeps one copy per variation, and `no-store` is never kept. Responses are
+  also kept apart by `Authorization`, so clients with different credentials can share
+  one cache.
+- `POST`, `PUT`, `PATCH` and `DELETE` remove what is stored for their URL.
+
+Per request, `headers={"Cache-Control": "no-cache"}` checks with the server first and
+`"no-store"` leaves the cache out. For APIs that send no caching headers, and for
+servers that go down, `Cache` has two options:
+
+```python
+cache = nextreq.Cache(
+    "http.db",
+    default_ttl=300,        # reuse responses that state no lifetime for 5 minutes
+    stale_if_error=3600,    # server down or answering 5xx: the last good answer, up to 1 h stale
+)
+client = nextreq.AsyncClient(cache=cache)
+cache.hits, cache.revalidations, cache.misses
+```
+
+The stored answer is used only after the request's retries have failed. Only `GET`
+and `HEAD` responses are stored, up to `max_size` (100 MiB; the least recently used
+go first). One `Cache` can serve several clients, sync and async, and a cache file can
+be shared between processes. The file holds URLs, response headers and bodies; request
+headers (credentials, cookies) and `Set-Cookie` are not written to it.
+
 ### Pagination
 
 ```python
@@ -550,6 +593,7 @@ dominates and the gaps narrow. What stays is the lower CPU cost per request.
 | WebSockets | ✅ sync + async | — | extra package | ✅ async |
 | Bounded-concurrency `gather()` | ✅ | — | — | — |
 | Client-side rate limiting | ✅ | — | — | — |
+| HTTP caching (RFC 9111) | ✅ memory or file | extra package | extra package | extra package |
 | Pagination | ✅ `paginate()` | `links` only | `links` only | `links` only |
 | Resumable downloads to a file | ✅ | — | — | — |
 | Unix domain sockets | ✅ | extra package | ✅ | ✅ |
@@ -633,7 +677,7 @@ with ThreadPoolExecutor(max_workers=20) as pool:
    ┌────────────▼─────────────────────────────────────────────┐
    │ python/nextreq   Client · AsyncClient · gather()          │  HTTP semantics:
    │                  redirects · cookies · auth · retries     │  identical for real
-   │                  hooks · typed parsing · otel             │  and mocked transports
+   │                  cache · hooks · typed parsing · otel     │  and mocked transports
    └───────┬───────────────────────────┬──────────────────────┘
            │ Rust transport            │ MockTransport · ASGI · WSGI
    ┌───────▼──────────────────────────────────────────────────┐
@@ -682,6 +726,10 @@ Known gaps, in rough priority order:
   used in the child, and forking while another thread is in the middle of a request
   is not supported (CPython itself warns about forking a multi-threaded process).
 - **The Public Suffix List is compiled in**, so it is as fresh as the release.
+- **The cache stores complete bodies only.** A response read with `stream()` is served
+  from the cache if it is there, but is not put there. `stale-while-revalidate` is not
+  implemented, and several identical requests sent at the same moment each go to the
+  server.
 - **Unix domain sockets are not available on Windows**; `uds=` raises
   `UnsupportedProtocol` there.
 

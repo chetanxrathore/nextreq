@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.0 - 2026-11-28
+
+### Added
+
+- **HTTP caching.** `cache=True` on either client keeps responses in memory and reuses
+  them as the HTTP caching rules (RFC 9111) allow; `cache="http.db"` keeps them in a
+  file between runs; `cache=Cache(...)` sets the options.
+  - A response is reused while its `Cache-Control: max-age` or `Expires` lasts, and
+    then checked with `If-None-Match` / `If-Modified-Since`; a `304` renews it.
+  - `Vary`, `no-store`, `no-cache`, `must-revalidate`, `Age` and the request
+    directives `no-cache`, `no-store`, `max-age`, `min-fresh`, `max-stale` and
+    `only-if-cached` are honoured.
+  - `POST`, `PUT`, `PATCH` and `DELETE` remove what is stored for their URL.
+  - Responses are kept apart by `Authorization`. Request credentials, cookies and
+    `Set-Cookie` are not written to the cache.
+  - `Cache(default_ttl=...)` covers APIs that send no caching headers,
+    `Cache(stale_if_error=...)` returns the last good answer when the server is down
+    or answers 500, 502, 503 or 504 (after the request's retries), and
+    `Cache(heuristic=True)` adds the browsers' `Last-Modified` rule.
+  - `cache.hits`, `cache.revalidations`, `cache.misses`, `cache.delete(url)` and
+    `cache.clear()`.
+- **`Response.from_cache`**: `True` when the body came from the cache.
+
+### Changed
+
+- With a cache and a rate limit on the same client, request hooks run before the
+  rate-limit wait, because the cache has to see the request the hooks produce. A
+  response served from the cache does not use up the rate limit.
+
 ## 0.4.0 - 2026-11-28
 
 This release adds what a program needs around the request itself when it works with a

@@ -55,7 +55,9 @@ async def test_async_download_writes_the_file(
     assert seen[0] == (0, size)
     assert seen[-1] == (size, size)
     assert [done for done, _ in seen] == sorted({done for done, _ in seen})
-    assert len(seen) >= 4
+    # One report per write. How many writes there are depends on how the body
+    # arrives: chunks that pile up while a write is running go out together.
+    assert len(seen) >= 2
 
 
 def test_download_accepts_a_string_path_and_replaces_an_old_file(

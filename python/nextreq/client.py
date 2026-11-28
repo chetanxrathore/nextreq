@@ -3,7 +3,8 @@
 The Rust engine (``_nextreq.HttpClient``) performs exactly one HTTP exchange per
 call. Everything with HTTP *semantics* lives here so it behaves identically
 for the real network and for the mock / ASGI / WSGI transports: redirects,
-the cookie jar, auth, retries with ``Retry-After``, hooks and typed parsing.
+the cookie jar, auth, retries with ``Retry-After``, the cache, hooks and typed
+parsing.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ from ._nextreq import (
     loop_bridge,
     request_target,
 )
+from .cache import STALE_ERROR_STATUSES, Cache, CacheTypes, coerce_cache
 from .downloads import WRITE_BATCH, Download, ProgressCallback
 from .exceptions import (
     ClientClosed,
@@ -568,6 +570,7 @@ class _BaseClient:
         raise_for_status: bool,
         retries: RetryTypes,
         rate_limit: RateLimitTypes,
+        cache: CacheTypes,
         on_request: Any,
         on_response: Any,
         on_error: Any,
@@ -594,6 +597,7 @@ class _BaseClient:
         self._raise_for_status = raise_for_status
         self._retry = _coerce_retry(retries)
         self._rate_limit = coerce_rate_limit(rate_limit)
+        self._cache, self._owns_cache = coerce_cache(cache)
         self._on_request: list[Any] = _as_hook_list(on_request)
         self._on_response: list[Any] = _as_hook_list(on_response)
         self._on_error: list[Any] = _as_hook_list(on_error)
@@ -633,6 +637,11 @@ class _BaseClient:
     def rate_limit(self) -> RateLimit | None:
         """The :class:`RateLimit` this client observes, if any."""
         return self._rate_limit
+
+    @property
+    def cache(self) -> Cache | None:
+        """The :class:`Cache` this client stores responses in, if any."""
+        return self._cache
 
     @property
     def is_closed(self) -> bool:
@@ -1086,6 +1095,9 @@ class Client(_BaseClient):
             in the URL (e.g. ``/var/run/docker.sock``). Not on Windows.
         rate_limit: requests per second, or a :class:`RateLimit`. Requests
             beyond it wait their turn. Default: no limit.
+        cache: ``True`` to reuse responses as their ``Cache-Control`` headers
+            allow (kept in memory), a file path to keep them on disk, or a
+            :class:`Cache`. Default: no cache.
         on_request / on_response / on_error: hooks (a callable or a list).
         transport: a custom :class:`Transport` (e.g. ``MockTransport``).
         app: a WSGI application to call in-process instead of the network.
@@ -1116,6 +1128,7 @@ class Client(_BaseClient):
         keepalive_expiry: float | None = 30.0,
         uds: str | os.PathLike[str] | None = None,
         rate_limit: RateLimitTypes = None,
+        cache: CacheTypes = None,
         on_request: RequestHook | Iterable[RequestHook] | None = None,
         on_response: ResponseHook | Iterable[ResponseHook] | None = None,
         on_error: ErrorHook | Iterable[ErrorHook] | None = None,
@@ -1142,6 +1155,7 @@ class Client(_BaseClient):
             raise_for_status=raise_for_status,
             retries=retries,
             rate_limit=rate_limit,
+            cache=cache,
             on_request=on_request,
             on_response=on_response,
             on_error=on_error,
@@ -1173,7 +1187,8 @@ class Client(_BaseClient):
     def _exchange(self, request: Request, stream: bool) -> Response:
         """One request/response exchange, with cookies and hooks applied."""
         limit = self._rate_limit
-        if limit is not None:
+        cache = self._cache
+        if limit is not None and cache is None:
             wait = limit.reserve()
             if wait > 0:
                 _sleep(wait)
@@ -1182,6 +1197,17 @@ class Client(_BaseClient):
         if self._on_request:
             for hook in self._on_request:
                 hook(request)
+        plan = None
+        if cache is not None:
+            # After the hooks, so that the cache sees the request as it is sent;
+            # before the rate limit, which a stored response does not use up.
+            plan = cache._plan(request)
+            if plan is not None and plan.response is not None:
+                return self._deliver(plan.response)
+            if limit is not None:
+                wait = limit.reserve()
+                if wait > 0:
+                    _sleep(wait)
         try:
             raw = self._raw
             if raw is not None:
@@ -1217,10 +1243,24 @@ class Client(_BaseClient):
             for error_hook in self._on_error:
                 error_hook(request, exc)
             raise
+        finally:
+            if plan is not None and plan.added:
+                plan.restore(request)  # also when interrupted: the request may be sent again
         self._store_cookies(request, response)
+        if cache is not None:
+            answer = cache._finish(request, response, plan)
+            if answer is not response:
+                response.close()  # the 304 that confirmed a stored response
+                response = answer
         if self._on_response:
             for response_hook in self._on_response:
                 response_hook(response)
+        return response
+
+    def _deliver(self, response: Response) -> Response:
+        """Hand out a response that the cache supplied without an exchange."""
+        for response_hook in self._on_response:
+            response_hook(response)
         return response
 
     def _exchange_authed(self, request: Request, stream: bool) -> Response:
@@ -1313,10 +1353,28 @@ class Client(_BaseClient):
             request = self._prepare(request)
         follow = self._follow_redirects if follow_redirects is None else follow_redirects
         policy = self._resolve_policy(retries, request.method)
-        if policy is None:
-            response = self._send_following(request, stream, follow)
+        cache = self._cache
+        try:
+            if policy is None:
+                response = self._send_following(request, stream, follow)
+            else:
+                response = self._send_retrying(request, stream, follow, policy)
+        except TransportError as exc:
+            # The server cannot be reached: a stored response may stand in.
+            stale = None
+            if cache is not None and _is_retryable(exc):
+                stale = cache._fallback(exc.request or request)
+            if stale is None:
+                raise
+            response = stale
         else:
-            response = self._send_retrying(request, stream, follow, policy)
+            if cache is not None and response.status_code in STALE_ERROR_STATUSES:
+                stale = cache._fallback(response.request)
+                if stale is not None:
+                    response.close()
+                    stale.history = response.history
+                    stale.retry_count = response.retry_count
+                    response = stale
         if (
             self._raise_for_status if raise_for_status is None else raise_for_status
         ) and response.status_code >= 400:
@@ -1676,6 +1734,8 @@ class Client(_BaseClient):
         closer = getattr(self._transport, "close", None)
         if callable(closer):
             closer()
+        if self._cache is not None and self._owns_cache:
+            self._cache.close()
 
     def __enter__(self) -> Self:
         return self
@@ -1737,6 +1797,7 @@ class AsyncClient(_BaseClient):
         keepalive_expiry: float | None = 30.0,
         uds: str | os.PathLike[str] | None = None,
         rate_limit: RateLimitTypes = None,
+        cache: CacheTypes = None,
         on_request: RequestHook | Iterable[RequestHook] | None = None,
         on_response: ResponseHook | Iterable[ResponseHook] | None = None,
         on_error: ErrorHook | Iterable[ErrorHook] | None = None,
@@ -1763,6 +1824,7 @@ class AsyncClient(_BaseClient):
             raise_for_status=raise_for_status,
             retries=retries,
             rate_limit=rate_limit,
+            cache=cache,
             on_request=on_request,
             on_response=on_response,
             on_error=on_error,
@@ -1801,7 +1863,8 @@ class AsyncClient(_BaseClient):
     async def _exchange(self, request: Request, stream: bool) -> Response:
         """One request/response exchange, with cookies and hooks applied."""
         limit = self._rate_limit
-        if limit is not None:
+        cache = self._cache
+        if limit is not None and cache is None:
             wait = limit.reserve()
             if wait > 0:
                 await _asleep(wait)
@@ -1812,6 +1875,17 @@ class AsyncClient(_BaseClient):
                 pending = hook(request)
                 if inspect.isawaitable(pending):
                     await pending
+        plan = None
+        if cache is not None:
+            # After the hooks, so that the cache sees the request as it is sent;
+            # before the rate limit, which a stored response does not use up.
+            plan = cache._plan(request)
+            if plan is not None and plan.response is not None:
+                return await self._deliver(plan.response)
+            if limit is not None:
+                wait = limit.reserve()
+                if wait > 0:
+                    await _asleep(wait)
         try:
             raw = self._raw
             if raw is not None:
@@ -1864,12 +1938,28 @@ class AsyncClient(_BaseClient):
                 if inspect.isawaitable(pending):
                     await pending
             raise
+        finally:
+            if plan is not None and plan.added:
+                plan.restore(request)  # also when cancelled: the request may be sent again
         self._store_cookies(request, response)
+        if cache is not None:
+            answer = cache._finish(request, response, plan)
+            if answer is not response:
+                await response.aclose()  # the 304 that confirmed a stored response
+                response = answer
         if self._on_response:
             for response_hook in self._on_response:
                 pending = response_hook(response)
                 if inspect.isawaitable(pending):
                     await pending
+        return response
+
+    async def _deliver(self, response: Response) -> Response:
+        """Hand out a response that the cache supplied without an exchange."""
+        for response_hook in self._on_response:
+            pending = response_hook(response)
+            if inspect.isawaitable(pending):
+                await pending
         return response
 
     async def _exchange_streamed(
@@ -2006,10 +2096,28 @@ class AsyncClient(_BaseClient):
             request = self._prepare(request)
         follow = self._follow_redirects if follow_redirects is None else follow_redirects
         policy = self._resolve_policy(retries, request.method)
-        if policy is None:
-            response = await self._send_following(request, stream, follow)
+        cache = self._cache
+        try:
+            if policy is None:
+                response = await self._send_following(request, stream, follow)
+            else:
+                response = await self._send_retrying(request, stream, follow, policy)
+        except TransportError as exc:
+            # The server cannot be reached: a stored response may stand in.
+            stale = None
+            if cache is not None and _is_retryable(exc):
+                stale = cache._fallback(exc.request or request)
+            if stale is None:
+                raise
+            response = stale
         else:
-            response = await self._send_retrying(request, stream, follow, policy)
+            if cache is not None and response.status_code in STALE_ERROR_STATUSES:
+                stale = cache._fallback(response.request)
+                if stale is not None:
+                    await response.aclose()
+                    stale.history = response.history
+                    stale.retry_count = response.retry_count
+                    response = stale
         if (
             self._raise_for_status if raise_for_status is None else raise_for_status
         ) and response.status_code >= 400:
@@ -2425,6 +2533,8 @@ class AsyncClient(_BaseClient):
         closer = getattr(self._transport, "aclose", None)
         if callable(closer):
             await closer()
+        if self._cache is not None and self._owns_cache:
+            self._cache.close()
 
     async def __aenter__(self) -> Self:
         return self
