@@ -238,6 +238,43 @@ def test_send_user_constructed_request_gets_client_defaults(server: LiveServer) 
 # -- cookies ------------------------------------------------------------------
 
 
+def test_cookie_jar_is_safe_to_share_between_threads() -> None:
+    # Every response sets a cookie while other threads build `Cookie` headers
+    # from the same jar. Without a lock in the jar this fails with "dictionary
+    # changed size during iteration", most readily on free-threaded Python.
+    numbers = iter(range(10**9))
+
+    def handler(request: Request) -> Response:
+        n = next(numbers)
+        return Response(
+            200, headers={"set-cookie": f"c{n % 300}=v{n}; Path=/; Max-Age={1 + n % 3}"}
+        )
+
+    failures: list[BaseException] = []
+    with nextreq.Client(
+        base_url="https://shop.example.com", transport=nextreq.MockTransport(handler)
+    ) as client:
+
+        def work() -> None:
+            try:
+                for i in range(300):
+                    client.get(f"/p{i % 7}")
+                    len(client.cookies)
+                    client.cookies.get(f"c{i}")
+                    if i % 50 == 0:
+                        client.cookies.delete(f"c{i}")
+            except BaseException as exc:
+                failures.append(exc)
+
+        threads = [threading.Thread(target=work) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert failures == []
+        assert 0 < len(client.cookies) <= 300
+
+
 def test_cookie_jar_persists_across_requests(client: nextreq.Client) -> None:
     assert client.get("/cookies").json() == {"cookies": {}}
     assert client.get("/cookies/set?session=abc&theme=dark").json() == {

@@ -93,14 +93,17 @@ class _CallAssertions:
 
     @property
     def called(self) -> bool:
+        """Whether it has been called at least once."""
         return bool(self.calls)
 
     @property
     def call_count(self) -> int:
+        """How many times it has been called."""
         return len(self.calls)
 
     @property
     def last_request(self) -> Request | None:
+        """The request of the most recent call, or ``None``."""
         return self.calls[-1].request if self.calls else None
 
     def _describe_calls(self) -> str:
@@ -109,10 +112,12 @@ class _CallAssertions:
         return ", ".join(f"{c.request.method} {c.request.url}" for c in self.calls)
 
     def assert_called(self) -> None:
+        """Raise ``AssertionError`` unless it has been called."""
         if not self.calls:
             raise AssertionError(f"Expected {self._label} to have been called, but it was not.")
 
     def assert_called_once(self) -> None:
+        """Raise ``AssertionError`` unless it has been called exactly once."""
         if len(self.calls) != 1:
             raise AssertionError(
                 f"Expected {self._label} to have been called once, "
@@ -120,6 +125,7 @@ class _CallAssertions:
             )
 
     def assert_not_called(self) -> None:
+        """Raise ``AssertionError`` if it has been called."""
         if self.calls:
             raise AssertionError(
                 f"Expected {self._label} not to have been called, "
@@ -127,6 +133,7 @@ class _CallAssertions:
             )
 
     def assert_call_count(self, expected: int) -> None:
+        """Raise ``AssertionError`` unless it has been called ``expected`` times."""
         if len(self.calls) != expected:
             raise AssertionError(
                 f"Expected {self._label} to have been called {expected} times, "
@@ -341,24 +348,31 @@ class MockTransport(_CallAssertions):
         return route
 
     def get(self, url: URLPattern = None, **matchers: Any) -> MockRoute:
+        """Add a route for ``GET`` requests. See :meth:`route`."""
         return self.route("GET", url, **matchers)
 
     def post(self, url: URLPattern = None, **matchers: Any) -> MockRoute:
+        """Add a route for ``POST`` requests. See :meth:`route`."""
         return self.route("POST", url, **matchers)
 
     def put(self, url: URLPattern = None, **matchers: Any) -> MockRoute:
+        """Add a route for ``PUT`` requests. See :meth:`route`."""
         return self.route("PUT", url, **matchers)
 
     def patch(self, url: URLPattern = None, **matchers: Any) -> MockRoute:
+        """Add a route for ``PATCH`` requests. See :meth:`route`."""
         return self.route("PATCH", url, **matchers)
 
     def delete(self, url: URLPattern = None, **matchers: Any) -> MockRoute:
+        """Add a route for ``DELETE`` requests. See :meth:`route`."""
         return self.route("DELETE", url, **matchers)
 
     def head(self, url: URLPattern = None, **matchers: Any) -> MockRoute:
+        """Add a route for ``HEAD`` requests. See :meth:`route`."""
         return self.route("HEAD", url, **matchers)
 
     def options(self, url: URLPattern = None, **matchers: Any) -> MockRoute:
+        """Add a route for ``OPTIONS`` requests. See :meth:`route`."""
         return self.route("OPTIONS", url, **matchers)
 
     def reset(self) -> None:
@@ -413,6 +427,7 @@ class MockTransport(_CallAssertions):
         return None
 
     def handle_request(self, request: Request) -> Response:
+        """Answer ``request`` from the routes. ``Client`` calls this."""
         call, reply = self._resolve(request)
         error = self._as_exception(reply)
         if error is not None:
@@ -436,6 +451,7 @@ class MockTransport(_CallAssertions):
         return self._finish(call, result)
 
     async def handle_async_request(self, request: Request) -> Response:
+        """Answer ``request`` from the routes. ``AsyncClient`` calls this."""
         call, reply = self._resolve(request)
         error = self._as_exception(reply)
         if error is not None:

@@ -240,6 +240,7 @@ class Auth:
         raise NotImplementedError
 
     def auth_flow(self, request: Request) -> Generator[Request, Response, None]:
+        """The requests to send for ``request``. By default it is sent once, after ``__call__``."""
         replaced = self(request)
         yield replaced if isinstance(replaced, Request) else request
 
@@ -685,6 +686,7 @@ class _BaseClient:
 
     @property
     def base_url(self) -> URL:
+        """The URL that relative request URLs are joined to."""
         return URL(self._base_url)
 
     @property
@@ -699,6 +701,7 @@ class _BaseClient:
 
     @property
     def timeout(self) -> Timeout | None:
+        """The client's default timeout, or ``None`` when requests have none."""
         return self._timeout
 
     @timeout.setter
@@ -707,6 +710,7 @@ class _BaseClient:
 
     @property
     def retries(self) -> RetryPolicy | None:
+        """The client's retry policy, or ``None`` when it does not retry."""
         return self._retry
 
     @property
@@ -731,15 +735,19 @@ class _BaseClient:
 
     @property
     def is_closed(self) -> bool:
+        """Whether the client has been closed."""
         return self._closed
 
     def add_request_hook(self, hook: RequestHook) -> None:
+        """Add a hook that is called with every request before it is sent."""
         self._on_request.append(hook)
 
     def add_response_hook(self, hook: ResponseHook) -> None:
+        """Add a hook that is called with every response."""
         self._on_response.append(hook)
 
     def add_error_hook(self, hook: ErrorHook) -> None:
+        """Add a hook that is called with ``(request, exception)`` when a request fails."""
         self._on_error.append(hook)
 
     # -- request construction --------------------------------------------
@@ -3114,6 +3122,7 @@ class _WebSocketBase:
 
     @property
     def closed(self) -> bool:
+        """Whether the connection has been closed."""
         return self._closed
 
     def _check_receivable(self) -> None:
@@ -3155,9 +3164,11 @@ class WebSocket(_WebSocketBase):
             await self._conn.send_bytes(bytes(data))
 
     async def send_text(self, text: str) -> None:
+        """Send a text message."""
         await self._conn.send_text(text)
 
     async def send_bytes(self, data: bytes) -> None:
+        """Send a binary message."""
         await self._conn.send_bytes(bytes(data))
 
     async def send_json(self, obj: Any, *, mode: Literal["text", "binary"] = "text") -> None:
@@ -3169,6 +3180,7 @@ class WebSocket(_WebSocketBase):
             await self._conn.send_text(payload.decode("utf-8"))
 
     async def ping(self, data: bytes = b"") -> None:
+        """Send a ping frame, with ``data`` as its payload."""
         await self._conn.ping(data)
 
     async def receive(self, *, timeout: float | None = None) -> str | bytes:
@@ -3192,12 +3204,15 @@ class WebSocket(_WebSocketBase):
         return self._unpack(message)
 
     async def receive_text(self, *, timeout: float | None = None) -> str:
+        """Receive the next message as ``str`` (a binary message is decoded as UTF-8)."""
         return _as_text(await self.receive(timeout=timeout))
 
     async def receive_bytes(self, *, timeout: float | None = None) -> bytes:
+        """Receive the next message as ``bytes`` (a text message is encoded as UTF-8)."""
         return _as_bytes(await self.receive(timeout=timeout))
 
     async def receive_json(self, *, timeout: float | None = None) -> Any:
+        """Receive the next message and parse it as JSON."""
         import json
 
         return json.loads(await self.receive(timeout=timeout))
@@ -3238,9 +3253,11 @@ class SyncWebSocket(_WebSocketBase):
             self._conn.send_bytes_blocking(bytes(data))
 
     def send_text(self, text: str) -> None:
+        """Send a text message."""
         self._conn.send_text_blocking(text)
 
     def send_bytes(self, data: bytes) -> None:
+        """Send a binary message."""
         self._conn.send_bytes_blocking(bytes(data))
 
     def send_json(self, obj: Any, *, mode: Literal["text", "binary"] = "text") -> None:
@@ -3252,6 +3269,7 @@ class SyncWebSocket(_WebSocketBase):
             self._conn.send_text_blocking(payload.decode("utf-8"))
 
     def ping(self, data: bytes = b"") -> None:
+        """Send a ping frame, with ``data`` as its payload."""
         self._conn.ping_blocking(data)
 
     def receive(self, *, timeout: float | None = None) -> str | bytes:
@@ -3265,12 +3283,15 @@ class SyncWebSocket(_WebSocketBase):
         return self._unpack(self._conn.receive_blocking(timeout))
 
     def receive_text(self, *, timeout: float | None = None) -> str:
+        """Receive the next message as ``str`` (a binary message is decoded as UTF-8)."""
         return _as_text(self.receive(timeout=timeout))
 
     def receive_bytes(self, *, timeout: float | None = None) -> bytes:
+        """Receive the next message as ``bytes`` (a text message is encoded as UTF-8)."""
         return _as_bytes(self.receive(timeout=timeout))
 
     def receive_json(self, *, timeout: float | None = None) -> Any:
+        """Receive the next message and parse it as JSON."""
         import json
 
         return json.loads(self.receive(timeout=timeout))

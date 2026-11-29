@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.1 - 2026-11-29
+
+### Fixed
+
+- **The cookie jar is safe to share between threads.** With one client used from
+  several threads, a response that set a cookie while another thread was building a
+  `Cookie` header could fail the request with `RuntimeError: dictionary changed size
+  during iteration`. `Cookies` now guards the jar with a lock. Found by running the
+  whole suite on free-threaded Python 3.14, where it showed up at once.
+
+### Changed
+
+- The benchmarks were run again for 0.9.0 (the published numbers were from 0.2.0).
+  Throughput is within 1 to 4% of 0.2.0 in every scenario, and peak memory is about
+  5 MB higher. `benches/RESULTS.md` and the tables in the README are refreshed.
+- Every public method and property now has a docstring (58 were missing one).
+
+### Tests
+
+- The whole suite passes on free-threaded CPython 3.14 with the GIL off, and CI has
+  a job for it (not required yet).
+- `tests/test_api_surface.py` checks what is written twice and has to stay in step:
+  the public methods and options of `Client` and `AsyncClient`, the pipeline steps of
+  the two, the type stubs against the compiled extension, and the export lists.
+
 ## 0.9.0 - 2026-11-29
 
 This is the first release on PyPI that contains the changes listed under 0.8.0.

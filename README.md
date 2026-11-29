@@ -25,8 +25,8 @@ print(r.json(), r.http_version, r.elapsed.total)
 ```
 
 - **Fast.** The I/O engine runs in Rust with the GIL released. On the local
-  benchmark below it is about 8× `requests` for sequential calls and 2.5× `aiohttp`
-  for async fan-out (3.3× with the built-in `gather()`). [Benchmarks](#benchmarks)
+  benchmark below it is more than 8× `requests` for sequential calls and 2.5× `aiohttp`
+  for async fan-out (3.2× with the built-in `gather()`). [Benchmarks](#benchmarks)
 - **Sync and async, one API.** `Client` and `AsyncClient` share every option and
   every feature, on one connection pool implementation.
 - **Typed end to end.** `client.get(url, model=User)` returns a `User` - statically
@@ -49,10 +49,10 @@ print(r.json(), r.http_version, r.elapsed.total)
   zstd decoding, proxies, optional HTTP/3.
 - **Zero mandatory dependencies.** Python 3.10+, one abi3 wheel per platform.
 
-> **Status:** young but thoroughly tested: 489 Python tests and 45 Rust tests, run
-> on CPython 3.10 (against the abi3 wheel) and 3.14, plus a threaded smoke test on
-> free-threaded CPython 3.14t. What it does not do is listed under
-> [Limitations](#limitations).
+> **Status:** young but thoroughly tested: more than 1,000 Python tests and 47 Rust
+> tests. CI runs them on CPython 3.10 to 3.14 on Linux, and on 3.13 on macOS and
+> Windows. The whole suite also passes on free-threaded CPython 3.14t with the GIL
+> off. What it does not do is listed under [Limitations](#limitations).
 
 ## Installation
 
@@ -703,62 +703,62 @@ overhead (no internet jitter). Everything here is produced by
 data are in [`benches/RESULTS.md`](benches/RESULTS.md).
 
 <!-- BENCHMARKS:START -->
-_Apple M2 Max · CPython 3.14.6 · nextreq 0.2.0 vs requests 2.34.2, httpx 0.28.1, aiohttp 3.14.5 · 2026-11-20 23:30 UTC. "nextreq speedup" is nextreq's throughput divided by that library's._
+_Apple M2 Max · CPython 3.14.6 · nextreq 0.9.0 vs requests 2.34.2, httpx 0.28.1, aiohttp 3.14.5 · 2026-11-29 21:10 UTC. "nextreq speedup" is nextreq's throughput divided by that library's._
 
 **1. Sequential sync GETs** - 500 GET requests for a small JSON document, one after another, over a single keep-alive connection.
 
 | Library | Requests/sec | nextreq speedup | p50 (ms) | p95 (ms) | p99 (ms) | Peak RSS (MB) |
 |---|---:|---:|---:|---:|---:|---:|
-| **nextreq** | 22,174 | baseline | 0.044 | 0.055 | 0.064 | 43.5 |
-| aiohttp (awaited sequentially) | 12,695 | 1.75× | 0.078 | 0.089 | 0.094 | 52.4 |
-| httpx | 5,116 | 4.33× | 0.189 | 0.219 | 0.400 | 66.8 |
-| requests | 2,812 | 7.89× | 0.355 | 0.375 | 0.396 | 48.9 |
+| **nextreq** | 21,898 | baseline | 0.044 | 0.056 | 0.064 | 49.2 |
+| aiohttp (awaited sequentially) | 12,513 | 1.75× | 0.079 | 0.091 | 0.098 | 52.5 |
+| httpx | 4,831 | 4.53× | 0.200 | 0.242 | 0.412 | 70.2 |
+| requests | 2,540 | 8.62× | 0.382 | 0.465 | 0.599 | 49.0 |
 
 **2. High-concurrency async fan-out** - 1000 GET requests with at most 50 in flight.
 
 | Library | Requests/sec | nextreq speedup | p50 (ms) | p95 (ms) | p99 (ms) | Peak RSS (MB) |
 |---|---:|---:|---:|---:|---:|---:|
-| **nextreq (client.gather)** | 79,980 | — | 0.221 | 0.417 | 0.481 | 49.7 |
-| **nextreq (asyncio.gather + Semaphore)** | 61,049 | baseline | 0.523 | 1.00 | 1.25 | 50.6 |
-| aiohttp | 24,549 | 2.49× | 1.21 | 1.89 | 2.23 | 54.3 |
-| requests (thread pool) | 3,279 | 18.62× | 13.7 | 26.3 | 33.4 | 53.6 |
-| httpx | 605 | 100.84× | 58.1 | 220 | 334 | 72.2 |
+| **nextreq (client.gather)** | 76,560 | — | 0.237 | 0.447 | 0.514 | 54.1 |
+| **nextreq (asyncio.gather + Semaphore)** | 59,513 | baseline | 0.511 | 0.864 | 1.18 | 53.8 |
+| aiohttp | 23,946 | 2.49× | 1.24 | 1.93 | 2.24 | 54.5 |
+| requests (thread pool) | 3,178 | 18.73× | 14.1 | 28.7 | 36.8 | 54.2 |
+| httpx | 615 | 96.84× | 56.4 | 226 | 316 | 71.7 |
 
 **3. Typed JSON deserialization** - 500 GET requests for a ~1.3 kB JSON document, each validated into a Pydantic v2 model (nested models, a list of 10 sub-objects, a datetime).
 
 | Library | Requests/sec | nextreq speedup | p50 (ms) | p95 (ms) | p99 (ms) | Peak RSS (MB) |
 |---|---:|---:|---:|---:|---:|---:|
-| **nextreq** | 16,509 | baseline | 0.059 | 0.071 | 0.078 | 54.7 |
-| aiohttp (awaited sequentially) | 9,576 | 1.72× | 0.104 | 0.114 | 0.123 | 62.8 |
-| httpx | 4,043 | 4.08× | 0.244 | 0.263 | 0.447 | 76.1 |
-| requests | 2,614 | 6.32× | 0.380 | 0.403 | 0.428 | 60.5 |
+| **nextreq** | 16,465 | baseline | 0.059 | 0.072 | 0.095 | 57.8 |
+| aiohttp (awaited sequentially) | 9,304 | 1.77× | 0.106 | 0.117 | 0.146 | 63.5 |
+| httpx | 3,868 | 4.26× | 0.255 | 0.276 | 0.466 | 76.5 |
+| requests | 2,470 | 6.67× | 0.396 | 0.447 | 0.555 | 60.7 |
 
 **4. SSE streaming throughput** - A stream of 10000 Server-Sent Events, consumed into event objects (event, data, id, retry).
 
 | Library | Events/sec | nextreq speedup | Time per stream (ms) | Peak RSS (MB) |
 |---|---:|---:|---:|---:|
-| **nextreq** | 2,963,915 | baseline | 3.37 | 44.0 |
-| requests + hand-written parser | 898,610 | 3.30× | 11.1 | 48.9 |
-| httpx + hand-written parser | 825,545 | 3.59× | 12.1 | 67.0 |
-| aiohttp + hand-written parser | 196,637 | 15.07× | 50.9 | 52.7 |
+| **nextreq** | 2,994,386 | baseline | 3.34 | 49.7 |
+| requests + hand-written parser | 886,967 | 3.38× | 11.3 | 49.6 |
+| httpx + hand-written parser | 827,538 | 3.62× | 12.1 | 66.9 |
+| aiohttp + hand-written parser | 195,567 | 15.31× | 51.1 | 53.0 |
 
 **5. Large payload downloads (bonus)** - 100 sequential GET requests, each downloading a 1 MiB body.
 
 | Library | Requests/sec | nextreq speedup | p50 (ms) | p95 (ms) | p99 (ms) | Peak RSS (MB) |
 |---|---:|---:|---:|---:|---:|---:|
-| **nextreq** | 5,478 | baseline | 0.178 | 0.219 | 0.235 | 50.5 |
-| aiohttp (awaited sequentially) | 4,723 | 1.16× | 0.209 | 0.231 | 0.246 | 54.4 |
-| httpx | 1,742 | 3.14× | 0.571 | 0.623 | 0.818 | 136.9 |
-| requests | 1,273 | 4.30× | 0.787 | 0.825 | 0.863 | 52.0 |
+| **nextreq** | 5,436 | baseline | 0.177 | 0.229 | 0.248 | 54.8 |
+| aiohttp (awaited sequentially) | 4,425 | 1.23× | 0.218 | 0.279 | 0.325 | 59.1 |
+| httpx | 1,589 | 3.42× | 0.610 | 0.823 | 1.03 | 153.1 |
+| requests | 1,224 | 4.44× | 0.810 | 0.872 | 0.973 | 52.2 |
 
 **Takeaways**
 
-- **Sequential sync GETs:** nextreq handles 22,174 req/s at a p50 of 0.044 ms - **7.9×** requests, **4.3×** httpx, **1.7×** aiohttp.
-- **Async fan-out:** with the same `asyncio.gather` + `Semaphore` harness nextreq reaches 61,049 req/s - **2.5×** aiohttp, **100.8×** httpx, **18.6×** requests. The built-in `client.gather()` reaches 79,980 req/s (1.31× the asyncio.gather harness, 3.3× aiohttp).
-- **Typed JSON:** `client.get(url, model=User)` (bytes validated straight into the model by pydantic-core) is **6.3×** requests, **4.1×** httpx, **1.7×** aiohttp doing `User.model_validate(response.json())`.
-- **SSE:** the Rust parser delivers 2,963,915 events/s as ready-made `SSEEvent` objects - **3.3×** requests, **3.6×** httpx, **15.1×** aiohttp with a hand-written Python parser.
-- **Large downloads:** for 1 MiB bodies, where memory copies rather than per-request overhead dominate, nextreq is **4.3×** requests, **3.1×** httpx, **1.2×** aiohttp.
-- **Memory:** nextreq's peak RSS stays between 44 and 55 MB across scenarios (interpreter included); see each table for the per-library comparison.
+- **Sequential sync GETs:** nextreq handles 21,898 req/s at a p50 of 0.044 ms - **8.6×** requests, **4.5×** httpx, **1.8×** aiohttp.
+- **Async fan-out:** with the same `asyncio.gather` + `Semaphore` harness nextreq reaches 59,513 req/s - **2.5×** aiohttp, **96.8×** httpx, **18.7×** requests. The built-in `client.gather()` reaches 76,560 req/s (1.29× the asyncio.gather harness, 3.2× aiohttp).
+- **Typed JSON:** `client.get(url, model=User)` (bytes validated straight into the model by pydantic-core) is **6.7×** requests, **4.3×** httpx, **1.8×** aiohttp doing `User.model_validate(response.json())`.
+- **SSE:** the Rust parser delivers 2,994,386 events/s as ready-made `SSEEvent` objects - **3.4×** requests, **3.6×** httpx, **15.3×** aiohttp with a hand-written Python parser.
+- **Large downloads:** for 1 MiB bodies, where memory copies rather than per-request overhead dominate, nextreq is **4.4×** requests, **3.4×** httpx, **1.2×** aiohttp.
+- **Memory:** nextreq's peak RSS stays between 49 and 58 MB across scenarios (interpreter included); see each table for the per-library comparison.
 <!-- BENCHMARKS:END -->
 
 Reproduce with `maturin develop --release && python benches/run_benchmarks.py`.
@@ -896,8 +896,10 @@ with ThreadPoolExecutor(max_workers=20) as pool:
   passes what is left of it with each request; Rust then drops the request when
   that runs out.
 - **Free-threading:** the extension declares itself safe without the GIL; every
-  exposed class is frozen and guards its state with Rust synchronisation. Wheels
-  target abi3 (CPython 3.10+) and, from 3.15, abi3t (PEP 803).
+  exposed class is frozen and guards its state with Rust synchronisation. The Python
+  layer guards what clients share (the cookie jar, the cache, the rate limit, the
+  circuit breaker) with locks. Wheels target abi3 (CPython 3.10+) and, from 3.15,
+  abi3t (PEP 803).
 - **Forking:** the runtime's threads do not survive `os.fork()`, so nextreq starts a
   new runtime and new connection pools in the child. Clients created before the fork
   (gunicorn `--preload`, `multiprocessing`) keep working there.

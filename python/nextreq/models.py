@@ -16,6 +16,7 @@ import re
 import shlex
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import (
     AsyncGenerator,
@@ -181,6 +182,7 @@ class URL:
 
     @property
     def scheme(self) -> str:
+        """The scheme in lower case, such as ``"https"``."""
         return str(self._split().scheme).lower()
 
     @property
@@ -205,26 +207,32 @@ class URL:
 
     @property
     def netloc(self) -> str:
+        """The part between ``//`` and the path: user name and password, host and port."""
         return str(self._split().netloc)
 
     @property
     def username(self) -> str:
+        """The user name in the URL, or an empty string."""
         return self._split().username or ""
 
     @property
     def password(self) -> str:
+        """The password in the URL, or an empty string."""
         return self._split().password or ""
 
     @property
     def path(self) -> str:
+        """The path, or ``"/"`` when the URL has none."""
         return self._split().path or "/"
 
     @property
     def query(self) -> str:
+        """The query string, without the ``?``."""
         return str(self._split().query)
 
     @property
     def fragment(self) -> str:
+        """The fragment, without the ``#``."""
         return str(self._split().fragment)
 
     @property
@@ -240,6 +248,7 @@ class URL:
 
     @property
     def is_absolute(self) -> bool:
+        """Whether the URL has both a scheme and a host."""
         parts = self._split()
         return bool(parts.scheme and parts.netloc)
 
@@ -248,9 +257,11 @@ class URL:
         return URL(urljoin(self._url, str(url)))
 
     def copy_merge_params(self, params: QueryParamTypes | None) -> URL:
+        """A new URL with ``params`` appended to the query."""
         return URL(merge_query(self._url, params))
 
     def without_userinfo(self) -> URL:
+        """A new URL without the user name and password."""
         parts = self._split()
         if "@" not in parts.netloc:
             return self
@@ -389,9 +400,11 @@ class Headers(MutableMapping[str, str]):
 
     @property
     def raw(self) -> list[tuple[str, str]]:
+        """The headers as a list of ``(name, value)`` pairs, with the names in lower case."""
         return list(self._list)
 
     def copy(self) -> Headers:
+        """A new ``Headers`` with the same items."""
         return Headers._from_raw(list(self._list))
 
     def __eq__(self, other: object) -> bool:
@@ -557,16 +570,24 @@ class Cookies(MutableMapping[str, str]):
     Behaves as a ``name -> value`` mapping for convenience. Cookies set
     directly (``client.cookies["k"] = "v"``) have no domain and are sent to
     every host; cookies received from servers are scoped as the server asked.
+
+    A jar can be used from several threads at once, as the jar of a client
+    that threads share is.
     """
 
-    __slots__ = ("_jar",)
+    __slots__ = ("_jar", "_lock")
 
     def __init__(self, cookies: CookieTypes | None = None) -> None:
         self._jar: dict[tuple[str, str, str], _Cookie] = {}
+        # Guards every change to the jar and every walk over it: one thread
+        # storing a cookie while another builds a `Cookie` header would
+        # otherwise fail with "dictionary changed size during iteration".
+        self._lock = threading.Lock()
         if cookies is None:
             return
         if isinstance(cookies, Cookies):
-            self._jar = dict(cookies._jar)
+            with cookies._lock:
+                self._jar = dict(cookies._jar)
         elif isinstance(cookies, Mapping):
             for name, value in cookies.items():
                 self.set(name, value)
@@ -586,28 +607,31 @@ class Cookies(MutableMapping[str, str]):
     ) -> None:
         """Store a cookie. An empty ``domain`` matches every host."""
         domain = domain.lower().lstrip(".")
-        self._jar[(domain, path, name)] = _Cookie(
-            name, value, domain, path, host_only=False, secure=secure, expires=expires
-        )
+        cookie = _Cookie(name, value, domain, path, host_only=False, secure=secure, expires=expires)
+        with self._lock:
+            self._jar[(domain, path, name)] = cookie
 
     def delete(self, name: str, *, domain: str | None = None, path: str | None = None) -> None:
         """Remove every cookie called ``name`` (optionally scoped)."""
-        for key in [
-            key
-            for key in self._jar
-            if key[2] == name
-            and (domain is None or key[0] == domain.lower().lstrip("."))
-            and (path is None or key[1] == path)
-        ]:
-            del self._jar[key]
+        with self._lock:
+            for key in [
+                key
+                for key in self._jar
+                if key[2] == name
+                and (domain is None or key[0] == domain.lower().lstrip("."))
+                and (path is None or key[1] == path)
+            ]:
+                del self._jar[key]
 
     def clear(self, *, domain: str | None = None) -> None:
-        if domain is None:
-            self._jar.clear()
-            return
-        wanted = domain.lower().lstrip(".")
-        for key in [key for key in self._jar if key[0] == wanted]:
-            del self._jar[key]
+        """Remove every cookie, or every cookie of ``domain``."""
+        with self._lock:
+            if domain is None:
+                self._jar.clear()
+                return
+            wanted = domain.lower().lstrip(".")
+            for key in [key for key in self._jar if key[0] == wanted]:
+                del self._jar[key]
 
     def extract(self, url: URL, set_cookie_headers: Iterable[str]) -> None:
         """Store cookies from ``Set-Cookie`` headers received for ``url``."""
@@ -647,9 +671,10 @@ class Cookies(MutableMapping[str, str]):
                 expires = _parse_cookie_expiry(attrs["expires"])
             key = (domain, path, name)
             if expires is not None and expires <= now:
-                self._jar.pop(key, None)
+                with self._lock:
+                    self._jar.pop(key, None)
                 continue
-            self._jar[key] = _Cookie(
+            cookie = _Cookie(
                 name,
                 value,
                 domain,
@@ -658,6 +683,8 @@ class Cookies(MutableMapping[str, str]):
                 secure="secure" in attrs,
                 expires=expires,
             )
+            with self._lock:
+                self._jar[key] = cookie
 
     def header_for(self, url: URL) -> str | None:
         """The ``Cookie`` header value to send to ``url``, if any."""
@@ -665,7 +692,9 @@ class Cookies(MutableMapping[str, str]):
             return None
         now = time.time()
         scheme, host, path = url.scheme, url.host, url.path
-        matched = [c for c in self._jar.values() if c.matches(scheme, host, path, now)]
+        with self._lock:
+            cookies = list(self._jar.values())
+        matched = [c for c in cookies if c.matches(scheme, host, path, now)]
         if not matched:
             return None
         matched.sort(key=lambda c: len(c.path), reverse=True)
@@ -780,17 +809,25 @@ class Cookies(MutableMapping[str, str]):
                 return
             raise
         now = time.time()
-        for cookie in _read_cookie_file(text, os.fspath(path)):
-            if cookie.expires is not None and cookie.expires <= now:
-                continue
-            self._jar[(cookie.domain, cookie.path, cookie.name)] = cookie
+        loaded = [
+            cookie
+            for cookie in _read_cookie_file(text, os.fspath(path))
+            if cookie.expires is None or cookie.expires > now
+        ]
+        with self._lock:
+            for cookie in loaded:
+                self._jar[(cookie.domain, cookie.path, cookie.name)] = cookie
 
     def _live(self) -> list[_Cookie]:
+        """The cookies that have not expired; the expired ones are dropped."""
         now = time.time()
-        expired = [k for k, c in self._jar.items() if c.expires is not None and c.expires <= now]
-        for key in expired:
-            del self._jar[key]
-        return list(self._jar.values())
+        with self._lock:
+            expired = [
+                k for k, c in self._jar.items() if c.expires is not None and c.expires <= now
+            ]
+            for key in expired:
+                del self._jar[key]
+            return list(self._jar.values())
 
     def __getitem__(self, name: str) -> str:
         for cookie in self._live():
@@ -802,9 +839,12 @@ class Cookies(MutableMapping[str, str]):
         self.set(name, value)
 
     def __delitem__(self, name: str) -> None:
-        if not any(key[2] == name for key in self._jar):
+        with self._lock:
+            keys = [key for key in self._jar if key[2] == name]
+            for key in keys:
+                del self._jar[key]
+        if not keys:
             raise KeyError(name)
-        self.delete(name)
 
     def __iter__(self) -> Iterator[str]:
         seen: set[str] = set()
@@ -1752,6 +1792,7 @@ class Response:
 
     @property
     def reason_phrase(self) -> str:
+        """The standard phrase for the status, such as ``"Not Found"``. Empty for an unknown status."""
         try:
             return HTTPStatus(self.status_code).phrase
         except ValueError:
@@ -1759,26 +1800,32 @@ class Response:
 
     @property
     def is_informational(self) -> bool:
+        """Whether the status is 1xx."""
         return 100 <= self.status_code < 200
 
     @property
     def is_success(self) -> bool:
+        """Whether the status is 2xx."""
         return 200 <= self.status_code < 300
 
     @property
     def is_redirect(self) -> bool:
+        """Whether the status is 301, 302, 303, 307 or 308 and a ``Location`` header is present."""
         return self.status_code in (301, 302, 303, 307, 308) and "location" in self.headers
 
     @property
     def is_client_error(self) -> bool:
+        """Whether the status is 4xx."""
         return 400 <= self.status_code < 500
 
     @property
     def is_server_error(self) -> bool:
+        """Whether the status is 5xx."""
         return 500 <= self.status_code < 600
 
     @property
     def is_error(self) -> bool:
+        """Whether the status is 4xx or 5xx."""
         return 400 <= self.status_code < 600
 
     @property
@@ -1837,10 +1884,12 @@ class Response:
 
     @property
     def is_stream_consumed(self) -> bool:
+        """Whether the streamed body has been read. It can be read once."""
         return self._stream_consumed
 
     @property
     def is_closed(self) -> bool:
+        """Whether the response has been closed."""
         return self._closed
 
     # -- buffered body ----------------------------------------------------

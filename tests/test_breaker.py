@@ -45,9 +45,11 @@ class Host:
         self.status = 200
         self.fail: BaseException | None = None
         self.calls = 0
+        self._lock = threading.Lock()
 
     def __call__(self, request: Request) -> Response:
-        self.calls += 1
+        with self._lock:  # some tests call it from several threads at once
+            self.calls += 1
         if self.fail is not None:
             raise self.fail
         return Response(self.status, text="ok")
