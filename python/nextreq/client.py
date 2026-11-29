@@ -45,7 +45,15 @@ from ._nextreq import (
 )
 from .breaker import FAILURES as _BREAKER_FAILURES
 from .breaker import CircuitBreaker, CircuitBreakerTypes, coerce_circuit_breaker
-from .cache import STALE_ERROR_STATUSES, Cache, CacheTypes, coerce_cache
+from .cache import (
+    STALE_ERROR_STATUSES,
+    Cache,
+    CacheTypes,
+    _Flight,
+    _FlightName,
+    _Plan,
+    coerce_cache,
+)
 from .downloads import WRITE_BATCH, Download, ProgressCallback
 from .exceptions import (
     CircuitOpen,
@@ -985,6 +993,14 @@ def _total_timeout(request: Request) -> TotalTimeout:
     )
 
 
+def _deadline_of(request: Request) -> float | None:
+    """When a call that starts now runs out of its total timeout, if it has one."""
+    timeout = request.timeout
+    if isinstance(timeout, Timeout) and timeout.total is not None:
+        return time.perf_counter() + timeout.total
+    return None
+
+
 def _time_left(request: Request) -> float:
     """Seconds left of the call's total timeout; raises when there are none."""
     assert request._deadline is not None
@@ -1008,6 +1024,23 @@ def _no_time_for(request: Request, delay: float) -> bool:
     """Whether a pause of ``delay`` seconds would use up the call's total timeout."""
     deadline = request._deadline
     return deadline is not None and time.perf_counter() + delay >= deadline
+
+
+def _refresh_request(request: Request) -> Request:
+    """A copy of ``request`` to check a stored response with, in the background."""
+    return Request._build(
+        request.method,
+        request.url,
+        Headers(request.headers),
+        request.content,
+        _prepared_timeout(request),
+        request._cookie_base,
+    )
+
+
+def _resolve(future: asyncio.Future[None]) -> None:
+    if not future.done():
+        future.set_result(None)
 
 
 def _can_resend(request: Request) -> bool:
@@ -1254,8 +1287,12 @@ class Client(_BaseClient):
 
     # -- sending ----------------------------------------------------------
 
-    def _exchange(self, request: Request, stream: bool) -> Response:
-        """One request/response exchange, with cookies and hooks applied."""
+    def _exchange(self, request: Request, stream: bool, refresh: bool = False) -> Response:
+        """One request/response exchange, with cookies and hooks applied.
+
+        ``refresh`` marks the background check of a stored response that has
+        already been handed out (stale-while-revalidate).
+        """
         limit = self._rate_limit
         cache = self._cache
         raw = self._raw
@@ -1280,10 +1317,20 @@ class Client(_BaseClient):
         plan = None
         if cache is not None:
             # After the hooks, so that the cache sees the request as it is sent.
-            plan = cache._plan(request)
-            if plan is not None and plan.response is not None:
-                return self._deliver(plan.response)
+            plan = cache._plan(request, tape is None and not refresh)
+            if plan is not None:
+                if plan.response is not None:
+                    if plan.refresh is not None:
+                        self._refresh_later(cache, request, plan.refresh)
+                    return self._deliver(plan.response)
+                if cache.coalesce:
+                    flight = cache._board(plan, request, not stream)
+                    if flight is not None:
+                        shared = self._join(cache, flight, plan, request)
+                        if shared is not None:
+                            return self._deliver(shared)
         trial = None  # set while the circuit breaker has let the request through
+        answered = False
         try:
             replayed = tape._play(request) if tape is not None else None
             if replayed is not None:
@@ -1316,7 +1363,8 @@ class Client(_BaseClient):
                     )
                 else:
                     # A transport cannot be interrupted: the total timeout is
-                    # checked before each exchange (above), not during it.
+                    # checked before each exchange (above) and between the
+                    # pieces of a streamed body, not during them.
                     assert self._transport is not None
                     started = time.perf_counter()
                     if request.stream is not None and not getattr(
@@ -1338,6 +1386,7 @@ class Client(_BaseClient):
                     if stream:
                         response.read()  # a recording needs the whole body
                     tape._record(request, response)
+            answered = True
         except Exception as exc:
             if trial is not None and isinstance(exc, _BREAKER_FAILURES):
                 assert breaker is not None
@@ -1352,11 +1401,21 @@ class Client(_BaseClient):
             if trial is not None:
                 assert breaker is not None
                 breaker._settle(request, trial, None)  # it ended without a verdict on the host
-            if plan is not None and plan.added:
-                plan.restore(request)  # also when interrupted: the request may be sent again
-        self._store_cookies(request, response)
-        if cache is not None:
-            answer = cache._finish(request, response, plan)
+            if plan is not None:
+                if plan.added:
+                    plan.restore(request)  # also when interrupted: the request may be sent again
+                if plan.flight is not None and not answered:
+                    assert cache is not None
+                    cache._land(plan)  # nothing to share: those who waited go on themselves
+        if cache is None:
+            self._store_cookies(request, response)
+        else:
+            try:
+                self._store_cookies(request, response)
+                answer = cache._finish(request, response, plan)
+            finally:
+                if plan is not None and plan.flight is not None:
+                    cache._land(plan)
             if answer is not response:
                 response.close()  # the 304 that confirmed a stored response
                 response = answer
@@ -1370,6 +1429,52 @@ class Client(_BaseClient):
         for response_hook in self._on_response:
             response_hook(response)
         return response
+
+    def _join(
+        self, cache: Cache, flight: _Flight, plan: _Plan, request: Request
+    ) -> Response | None:
+        """Wait for an identical request that is on its way and share its answer.
+
+        ``None`` when it brought nothing that can be shared: the caller then
+        sends its own request.
+        """
+        started = time.perf_counter()
+        try:
+            left = None if request._deadline is None else _time_left(request)
+            if not cache._wait(flight, left):
+                raise _total_timeout(request)
+        except BaseException as exc:
+            plan.restore(request)
+            if isinstance(exc, Exception):
+                for error_hook in self._on_error:
+                    error_hook(request, exc)
+            raise
+        shared = cache._shared(flight, request, started)
+        if shared is not None:
+            plan.restore(request)
+        return shared
+
+    def _refresh_later(self, cache: Cache, request: Request, name: _FlightName) -> None:
+        """Check a stored response with the server without making the caller wait."""
+        worker = threading.Thread(
+            target=self._refresh,
+            args=(cache, _refresh_request(request), name),
+            name="nextreq-cache-refresh",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except RuntimeError:  # no thread to be had: a later request tries again
+            cache._refreshed(name)
+
+    def _refresh(self, cache: Cache, request: Request, name: _FlightName) -> None:
+        try:
+            # A failure changes nothing: the stored response stays as it is and
+            # the next request that finds it stale starts another check.
+            with contextlib.suppress(Exception):
+                self._exchange(request, False, True).close()
+        finally:
+            cache._refreshed(name)
 
     def _exchange_authed(self, request: Request, stream: bool) -> Response:
         """One exchange, or as many as the request's auth flow asks for."""
@@ -1468,9 +1573,6 @@ class Client(_BaseClient):
             self._check_open()
         if not request._prepared:
             request = self._prepare(request)
-        follow = self._follow_redirects if follow_redirects is None else follow_redirects
-        policy = self._resolve_policy(retries, request.method)
-        cache = self._cache
         timeout = request.timeout
         # The total timeout starts here and covers all that this call does.
         request._deadline = (
@@ -1478,6 +1580,20 @@ class Client(_BaseClient):
             if isinstance(timeout, Timeout) and timeout.total is not None
             else None
         )
+        return self._dispatch(request, stream, follow_redirects, raise_for_status, retries)
+
+    def _dispatch(
+        self,
+        request: Request,
+        stream: bool,
+        follow_redirects: bool | None = None,
+        raise_for_status: bool | None = None,
+        retries: RetryTypes | _Unset = UNSET,
+    ) -> Response:
+        """Send a prepared request whose total timeout is already running."""
+        follow = self._follow_redirects if follow_redirects is None else follow_redirects
+        policy = self._resolve_policy(retries, request.method)
+        cache = self._cache
         try:
             if policy is None:
                 response = self._send_following(request, stream, follow)
@@ -1727,6 +1843,8 @@ class Client(_BaseClient):
                 up again: from where it stopped, or from the start when the
                 server sent no ``ETag`` or ``Last-Modified`` to check the
                 rest against.
+            timeout: ``Timeout(total=...)`` bounds the whole download, however
+                often it is picked up again.
 
         Returns the path of the finished file.
         """
@@ -1735,10 +1853,18 @@ class Client(_BaseClient):
         send_options["raise_for_status"] = False
         state = Download(path, resume=resume, on_progress=on_progress)
         attempt = 0
+        deadline: float | None = None
         while True:
+            if self._closed:
+                self._check_open()
             request = self.build_request(method, url, **build_options)
             state.prepare(request)
-            response = self.send(request, stream=True, **send_options)
+            if attempt == 0 and deadline is None:
+                # One total timeout for the whole download, however often the
+                # connection breaks and the rest is asked for again.
+                deadline = _deadline_of(request)
+            request._deadline = deadline
+            response = self._dispatch(request, True, **send_options)
             try:
                 if response.status_code == 416 and state.ranged:
                     state.restart()  # the part is not a prefix of the file
@@ -1753,11 +1879,15 @@ class Client(_BaseClient):
                 return state.complete(response)
             except TransportError as exc:
                 state.interrupted()
+                if exc.request is None:
+                    exc.request = request
                 if not _can_continue(policy, attempt, request, exc):
                     raise
-                attempt += 1
                 assert policy is not None
-                delay = policy.delay(attempt)
+                delay = policy.delay(attempt + 1)
+                if _no_time_for(request, delay):
+                    raise  # the real failure says more than a timeout would
+                attempt += 1
             except BaseException:
                 state.interrupted()
                 raise
@@ -1961,6 +2091,8 @@ class AsyncClient(_BaseClient):
         )
         self._transport: AsyncTransport | None = transport
         self._loop: asyncio.AbstractEventLoop | None = None
+        # Stored responses being checked in the background (stale-while-revalidate).
+        self._refreshes: set[asyncio.Task[None]] = set()
         self._bridge: LoopBridge | None = None
         if transport is None:
             if _engine is not None:
@@ -1990,8 +2122,12 @@ class AsyncClient(_BaseClient):
         self._loop = loop
         self._bridge = loop_bridge(loop)
 
-    async def _exchange(self, request: Request, stream: bool) -> Response:
-        """One request/response exchange, with cookies and hooks applied."""
+    async def _exchange(self, request: Request, stream: bool, refresh: bool = False) -> Response:
+        """One request/response exchange, with cookies and hooks applied.
+
+        ``refresh`` marks the background check of a stored response that has
+        already been handed out (stale-while-revalidate).
+        """
         limit = self._rate_limit
         cache = self._cache
         raw = self._raw
@@ -2018,10 +2154,20 @@ class AsyncClient(_BaseClient):
         plan = None
         if cache is not None:
             # After the hooks, so that the cache sees the request as it is sent.
-            plan = cache._plan(request)
-            if plan is not None and plan.response is not None:
-                return await self._deliver(plan.response)
+            plan = cache._plan(request, tape is None and not refresh)
+            if plan is not None:
+                if plan.response is not None:
+                    if plan.refresh is not None:
+                        self._refresh_later(cache, request, plan.refresh)
+                    return await self._deliver(plan.response)
+                if cache.coalesce:
+                    flight = cache._board(plan, request, not stream)
+                    if flight is not None:
+                        shared = await self._join(cache, flight, plan, request)
+                        if shared is not None:
+                            return await self._deliver(shared)
         trial = None  # set while the circuit breaker has let the request through
+        answered = False
         try:
             replayed = tape._play(request) if tape is not None else None
             if replayed is not None:
@@ -2067,7 +2213,8 @@ class AsyncClient(_BaseClient):
                         )
                 else:
                     # A transport is not interrupted: the total timeout is
-                    # checked before each exchange (above), not during it.
+                    # checked before each exchange (above) and between the
+                    # pieces of a streamed body, not during them.
                     assert self._transport is not None
                     started = time.perf_counter()
                     if request.stream is not None and not getattr(
@@ -2089,6 +2236,7 @@ class AsyncClient(_BaseClient):
                     if stream:
                         await response.aread()  # a recording needs the whole body
                     tape._record(request, response)
+            answered = True
         except Exception as exc:
             if trial is not None and isinstance(exc, _BREAKER_FAILURES):
                 assert breaker is not None
@@ -2105,11 +2253,21 @@ class AsyncClient(_BaseClient):
             if trial is not None:
                 assert breaker is not None
                 breaker._settle(request, trial, None)  # cancelled, or no verdict on the host
-            if plan is not None and plan.added:
-                plan.restore(request)  # also when cancelled: the request may be sent again
-        self._store_cookies(request, response)
-        if cache is not None:
-            answer = cache._finish(request, response, plan)
+            if plan is not None:
+                if plan.added:
+                    plan.restore(request)  # also when cancelled: the request may be sent again
+                if plan.flight is not None and not answered:
+                    assert cache is not None
+                    cache._land(plan)  # nothing to share: those who waited go on themselves
+        if cache is None:
+            self._store_cookies(request, response)
+        else:
+            try:
+                self._store_cookies(request, response)
+                answer = cache._finish(request, response, plan)
+            finally:
+                if plan is not None and plan.flight is not None:
+                    cache._land(plan)
             if answer is not response:
                 await response.aclose()  # the 304 that confirmed a stored response
                 response = answer
@@ -2127,6 +2285,65 @@ class AsyncClient(_BaseClient):
             if inspect.isawaitable(pending):
                 await pending
         return response
+
+    async def _join(
+        self, cache: Cache, flight: _Flight, plan: _Plan, request: Request
+    ) -> Response | None:
+        """Wait for an identical request that is on its way and share its answer.
+
+        ``None`` when it brought nothing that can be shared: the caller then
+        sends its own request.
+        """
+        started = time.perf_counter()
+        loop = _get_running_loop()
+        landed: asyncio.Future[None] = loop.create_future()
+
+        def wake() -> None:
+            # Called by whoever made the request, possibly from another thread.
+            with contextlib.suppress(RuntimeError):  # this loop is closed by now
+                loop.call_soon_threadsafe(_resolve, landed)
+
+        try:
+            left = None if request._deadline is None else _time_left(request)
+            if cache._watch(flight, wake):
+                try:
+                    await asyncio.wait_for(landed, left)
+                except asyncio.TimeoutError:
+                    raise _total_timeout(request) from None
+        except BaseException as exc:
+            plan.restore(request)
+            if isinstance(exc, Exception):
+                for error_hook in self._on_error:
+                    pending = error_hook(request, exc)
+                    if inspect.isawaitable(pending):
+                        await pending
+            raise
+        shared = cache._shared(flight, request, started)
+        if shared is not None:
+            plan.restore(request)
+        return shared
+
+    def _refresh_later(self, cache: Cache, request: Request, name: _FlightName) -> None:
+        """Check a stored response with the server without making the caller wait."""
+        check = self._refresh(cache, _refresh_request(request), name)
+        try:
+            task = _get_running_loop().create_task(check)
+        except BaseException:
+            check.close()
+            cache._refreshed(name)
+            raise
+        self._refreshes.add(task)
+        task.add_done_callback(self._refreshes.discard)
+
+    async def _refresh(self, cache: Cache, request: Request, name: _FlightName) -> None:
+        try:
+            # A failure changes nothing: the stored response stays as it is and
+            # the next request that finds it stale starts another check.
+            with contextlib.suppress(Exception):
+                response = await self._exchange(request, False, True)
+                await response.aclose()
+        finally:
+            cache._refreshed(name)
 
     async def _exchange_streamed(
         self,
@@ -2271,9 +2488,6 @@ class AsyncClient(_BaseClient):
             self._check_open()
         if not request._prepared:
             request = self._prepare(request)
-        follow = self._follow_redirects if follow_redirects is None else follow_redirects
-        policy = self._resolve_policy(retries, request.method)
-        cache = self._cache
         timeout = request.timeout
         # The total timeout starts here and covers all that this call does.
         request._deadline = (
@@ -2281,6 +2495,20 @@ class AsyncClient(_BaseClient):
             if isinstance(timeout, Timeout) and timeout.total is not None
             else None
         )
+        return await self._dispatch(request, stream, follow_redirects, raise_for_status, retries)
+
+    async def _dispatch(
+        self,
+        request: Request,
+        stream: bool,
+        follow_redirects: bool | None = None,
+        raise_for_status: bool | None = None,
+        retries: RetryTypes | _Unset = UNSET,
+    ) -> Response:
+        """Send a prepared request whose total timeout is already running."""
+        follow = self._follow_redirects if follow_redirects is None else follow_redirects
+        policy = self._resolve_policy(retries, request.method)
+        cache = self._cache
         try:
             if policy is None:
                 response = await self._send_following(request, stream, follow)
@@ -2529,10 +2757,16 @@ class AsyncClient(_BaseClient):
         state = Download(path, resume=resume, on_progress=on_progress)
         loop = _get_running_loop()
         attempt = 0
+        deadline: float | None = None
         while True:
+            if self._closed:
+                self._check_open()
             request = self.build_request(method, url, **build_options)
             state.prepare(request)
-            response = await self.send(request, stream=True, **send_options)
+            if attempt == 0 and deadline is None:
+                deadline = _deadline_of(request)  # one total timeout for the whole download
+            request._deadline = deadline
+            response = await self._dispatch(request, True, **send_options)
             pending: list[bytes] = []
             try:
                 if response.status_code == 416 and state.ranged:
@@ -2559,11 +2793,15 @@ class AsyncClient(_BaseClient):
                 if pending:  # keep what arrived before the connection broke
                     state.write(pending)
                 state.interrupted()
+                if exc.request is None:
+                    exc.request = request
                 if not _can_continue(policy, attempt, request, exc):
                     raise
-                attempt += 1
                 assert policy is not None
-                delay = policy.delay(attempt)
+                delay = policy.delay(attempt + 1)
+                if _no_time_for(request, delay):
+                    raise  # the real failure says more than a timeout would
+                attempt += 1
             except BaseException:
                 state.interrupted()
                 raise
@@ -2712,6 +2950,13 @@ class AsyncClient(_BaseClient):
         if self._closed:
             return
         self._closed = True
+        if self._refreshes:
+            # Background checks of stored responses are not worth waiting for.
+            loop = _get_running_loop()
+            checks = [task for task in self._refreshes if task.get_loop() is loop]
+            for task in checks:
+                task.cancel()
+            await asyncio.gather(*checks, return_exceptions=True)
         if self._raw is not None and self._owns_raw:
             self._raw.close()
         closer = getattr(self._transport, "aclose", None)

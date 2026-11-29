@@ -1,5 +1,49 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **The total timeout covers streamed bodies and downloads.** With `stream()` and
+  `stream=True`, `Timeout(total=...)` keeps running while the body is read:
+  `iter_bytes()`, `iter_lines()`, `iter_sse()`, `read()` and their async forms raise
+  `TotalTimeout` when the time is up. `download()` counts as one call, so the limit
+  covers the whole file, including every time a broken connection is picked up
+  again; a pause that does not fit into the time left is not started.
+- **Identical requests share one fetch.** With a cache, requests for the same
+  response that are made at the same moment (by threads, by tasks, by `gather()`, or
+  by several clients that use one `Cache`) send one request; the others wait for its
+  answer and get it with `from_cache` set.
+  - Requests share only if their credentials, their cookies and the headers named
+    by `Vary` are the same. A request that sends its own `Cache-Control` does not
+    wait, and a streamed request is not waited for.
+  - A response that may not be stored, an error status of 500 or above and a failed
+    request are not shared: the requests that waited then ask for themselves. URLs
+    that answer with responses that cannot be stored are remembered, so later
+    requests for them do not wait.
+  - The wait counts against `Timeout(total=...)` and takes no rate-limit slot.
+  - `cache.shared` counts the requests answered this way; `Cache(coalesce=False)`
+    turns it off.
+- **`stale-while-revalidate`** (RFC 5861). A stored response that carries the
+  directive is returned at once while it is within that window past its lifetime,
+  and is checked with the server in the background.
+  - `Cache(stale_while_revalidate=300)` sets a window for responses without the
+    directive; `stale_while_revalidate=False` switches the behaviour off.
+  - One check runs per response at a time, in a daemon thread (`Client`) or a task
+    (`AsyncClient`, cancelled by `aclose()`). A check that fails changes nothing.
+  - Not applied to a response marked `must-revalidate` or `no-cache`, to a request
+    that sends its own `Cache-Control`, or while a cassette is recording or
+    replaying.
+
+### Changed
+
+- A streamed body that is still being read when the total timeout runs out now
+  raises `TotalTimeout`. Until now the total ended when the headers arrived. A
+  stream that is meant to stay open should not have a total: leave it off, or pass
+  `timeout=Timeout(total=None)` for that request.
+- A cache file that has been closed is not opened again: after `Cache.close()` the
+  cache stores and finds nothing.
+
 ## 0.7.0 - 2026-11-29
 
 ### Added

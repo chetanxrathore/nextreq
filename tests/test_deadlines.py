@@ -134,19 +134,180 @@ def test_a_phase_timeout_still_applies_first(server: LiveServer) -> None:
         client.get(SLOW, timeout=Timeout(read=0.2, total=2))
 
 
-def test_streamed_response_is_covered_until_its_headers(server: LiveServer) -> None:
+# -- streamed bodies and downloads --------------------------------------------
+
+
+def test_the_headers_of_a_streamed_response_count(server: LiveServer) -> None:
+    with (
+        nextreq.Client(base_url=server.url) as client,
+        pytest.raises(TotalTimeout),
+        client.stream("GET", SLOW, timeout=Timeout(total=0.3)),
+    ):
+        pass
+
+
+def test_a_streamed_body_counts(server: LiveServer) -> None:
     with nextreq.Client(base_url=server.url) as client:
-        # Headers that are late count against the total ...
-        with pytest.raises(TotalTimeout), client.stream("GET", SLOW, timeout=Timeout(total=0.3)):
-            pass
-        # ... a body that is late does not: `read` is what bounds it.
-        timeout = Timeout(read=0.6, total=0.3)
-        with client.stream("GET", "/slow-body?stall=3", timeout=timeout) as response:
+        watch = Stopwatch()
+        # The server sends a first chunk and then nothing for three seconds.
+        with client.stream("GET", "/slow-body?stall=3", timeout=Timeout(total=0.5)) as response:
             chunks = response.iter_bytes()
             assert next(chunks) == b"first chunk"
-            time.sleep(0.4)  # the total has passed by now
-            with pytest.raises(nextreq.ReadTimeout):
+            with pytest.raises(TotalTimeout) as info:
                 next(chunks)
+        assert 0.4 <= watch.elapsed < 2
+        assert "total timeout of 0.500s" in str(info.value)
+        assert isinstance(info.value, nextreq.TimeoutException)
+
+
+def test_reading_a_streamed_body_in_one_go_counts(server: LiveServer) -> None:
+    with nextreq.Client(base_url=server.url) as client:
+        watch = Stopwatch()
+        with (
+            client.stream("GET", "/slow-body?stall=3", timeout=Timeout(total=0.5)) as response,
+            pytest.raises(TotalTimeout),
+        ):
+            response.read()
+        assert watch.elapsed < 2
+
+
+def test_a_long_stream_ends_when_the_time_is_up(server: LiveServer) -> None:
+    with nextreq.Client(base_url=server.url) as client:
+        watch = Stopwatch()
+        seen = 0
+        # 400 chunks, 5 ms apart: two seconds, of which the call allows 0.5.
+        with (
+            client.stream("GET", "/stream/400", timeout=Timeout(total=0.5)) as response,
+            pytest.raises(TotalTimeout),
+        ):
+            for _ in response.iter_bytes():
+                seen += 1
+        assert seen > 0  # what arrived in time was handed out
+        assert watch.elapsed < 1.5
+
+
+def test_server_sent_events_count(server: LiveServer) -> None:
+    with nextreq.Client(base_url=server.url) as client:
+        events = []
+        with (
+            client.stream(
+                "GET", "/sse?count=50&delay=0.1", timeout=Timeout(total=0.55)
+            ) as response,
+            pytest.raises(TotalTimeout),
+        ):
+            for event in response.iter_sse():
+                events.append(event.id)
+        assert events[:3] == ["0", "1", "2"]
+        assert len(events) < 20
+
+
+def test_a_stream_that_is_done_in_time_is_not_touched(server: LiveServer) -> None:
+    with (
+        nextreq.Client(base_url=server.url) as client,
+        client.stream("GET", "/stream/5", timeout=Timeout(total=5)) as response,
+    ):
+        assert b"".join(response.iter_bytes()) == b"chunk-0;chunk-1;chunk-2;chunk-3;chunk-4;"
+
+
+def test_a_caller_that_waits_too_long_before_reading_is_out_of_time(server: LiveServer) -> None:
+    with (
+        nextreq.Client(base_url=server.url) as client,
+        client.stream("GET", "/stream/3", timeout=Timeout(total=0.4)) as response,
+    ):
+        time.sleep(0.6)  # the clock of the call keeps running while the caller waits
+        with pytest.raises(TotalTimeout):
+            response.read()
+
+
+def test_a_download_counts_as_one_call(server: LiveServer, tmp_path: Any) -> None:
+    target = tmp_path / "file.bin"
+    with nextreq.Client(base_url=server.url) as client:
+        watch = Stopwatch()
+        with pytest.raises(TotalTimeout):
+            client.download("/slow-body?stall=3", target, timeout=Timeout(total=0.5))
+        assert 0.4 <= watch.elapsed < 2
+        assert not target.exists()
+
+
+def test_a_download_does_not_pause_longer_than_the_time_left(
+    server: LiveServer, tmp_path: Any
+) -> None:
+    # Every connection is cut after 1000 bytes. The pauses before picking the
+    # download up again are 0.4 s and 0.8 s; the second one no longer fits.
+    policy = RetryPolicy(max_attempts=8, backoff_factor=0.4, jitter=False)
+    with nextreq.Client(base_url=server.url, retries=policy) as client:
+        watch = Stopwatch()
+        with pytest.raises(nextreq.TransportError) as info:
+            client.download(
+                "/file?size=50000&drop_after=1000&drops=99&key=pause",
+                tmp_path / "file.bin",
+                timeout=Timeout(total=1.2),
+            )
+        assert not isinstance(info.value, TotalTimeout)  # the real failure is reported
+        assert watch.elapsed < 1.2
+        assert len(server.file_requests) == 2
+
+
+def broken_then_slow(calls: list[float]) -> Any:
+    """A handler whose first body breaks after half a second and whose second
+    body takes 0.6 s to arrive."""
+
+    def first() -> Iterator[bytes]:
+        yield b"a" * 10
+        time.sleep(0.5)
+        raise nextreq.ReadError("connection lost")
+
+    def second() -> Iterator[bytes]:
+        for _ in range(6):
+            time.sleep(0.1)
+            yield b"b" * 10
+
+    def handler(request: Request) -> Response:
+        calls.append(time.perf_counter())
+        headers = {"etag": '"v1"'}
+        return Response(200, headers=headers, stream=first() if len(calls) == 1 else second())
+
+    return handler
+
+
+def test_picking_a_download_up_again_does_not_restart_the_clock(tmp_path: Any) -> None:
+    calls: list[float] = []
+    policy = RetryPolicy(max_attempts=3, backoff_factor=0, jitter=False)
+    transport = MockTransport(broken_then_slow(calls))
+    with nextreq.Client(transport=transport, retries=policy) as client:
+        watch = Stopwatch()
+        # 0.5 s for the first try and 0.6 s for the second are more than 0.8 s.
+        with pytest.raises(TotalTimeout):
+            client.download(
+                "https://files.example.com/a", tmp_path / "a", timeout=Timeout(total=0.8)
+            )
+        assert 0.75 <= watch.elapsed < 2
+        assert len(calls) == 2
+
+
+def test_a_transport_body_is_checked_between_its_pieces() -> None:
+    def body() -> Iterator[bytes]:
+        for n in range(20):
+            time.sleep(0.05)
+            yield b"%d;" % n
+
+    transport = MockTransport(lambda request: Response(200, stream=body()))
+    with nextreq.Client(transport=transport) as client:
+        seen = []
+        watch = Stopwatch()
+        with (
+            client.stream(
+                "GET", "https://api.example.com/", timeout=Timeout(total=0.3)
+            ) as response,
+            pytest.raises(TotalTimeout) as info,
+        ):
+            seen.extend(response.iter_bytes())
+        assert 0 < len(seen) < 10
+        assert watch.elapsed < 1.5
+        assert info.value.request is response.request
+        # Read in one go inside the call, the body is bounded in the same way.
+        with pytest.raises(TotalTimeout):
+            client.get("https://api.example.com/", timeout=Timeout(total=0.3))
 
 
 def test_waiting_for_a_connection_counts(server: LiveServer) -> None:
@@ -378,18 +539,95 @@ async def test_async_total_covers_the_body(server: LiveServer) -> None:
         assert watch.elapsed < 1.5
 
 
-async def test_async_streamed_response_is_covered_until_its_headers(server: LiveServer) -> None:
+async def test_async_headers_of_a_streamed_response_count(server: LiveServer) -> None:
     async with nextreq.AsyncClient(base_url=server.url) as client:
         with pytest.raises(TotalTimeout):
             async with client.stream("GET", SLOW, timeout=Timeout(total=0.3)):
                 pass
-        timeout = Timeout(read=0.6, total=0.3)
+
+
+async def test_async_streamed_body_counts(server: LiveServer) -> None:
+    async with nextreq.AsyncClient(base_url=server.url) as client:
+        watch = Stopwatch()
+        timeout = Timeout(total=0.5)
         async with client.stream("GET", "/slow-body?stall=3", timeout=timeout) as response:
             chunks = response.aiter_bytes()
             assert await chunks.__anext__() == b"first chunk"
-            await asyncio.sleep(0.4)
-            with pytest.raises(nextreq.ReadTimeout):
+            with pytest.raises(TotalTimeout) as info:
                 await chunks.__anext__()
+        assert 0.4 <= watch.elapsed < 2
+        assert "total timeout of 0.500s" in str(info.value)
+
+
+async def test_async_reading_a_streamed_body_in_one_go_counts(server: LiveServer) -> None:
+    async with nextreq.AsyncClient(base_url=server.url) as client:
+        watch = Stopwatch()
+        timeout = Timeout(total=0.5)
+        async with client.stream("GET", "/slow-body?stall=3", timeout=timeout) as response:
+            with pytest.raises(TotalTimeout):
+                await response.aread()
+        assert watch.elapsed < 2
+
+
+async def test_async_server_sent_events_count(server: LiveServer) -> None:
+    async with nextreq.AsyncClient(base_url=server.url) as client:
+        events = []
+        timeout = Timeout(total=0.55)
+        async with client.stream("GET", "/sse?count=50&delay=0.1", timeout=timeout) as response:
+            with pytest.raises(TotalTimeout):
+                async for event in response.aiter_sse():
+                    events.append(event.id)
+        assert events[:3] == ["0", "1", "2"]
+        assert len(events) < 20
+
+
+async def test_async_download_counts_as_one_call(server: LiveServer, tmp_path: Any) -> None:
+    target = tmp_path / "file.bin"
+    async with nextreq.AsyncClient(base_url=server.url) as client:
+        watch = Stopwatch()
+        with pytest.raises(TotalTimeout):
+            await client.download("/slow-body?stall=3", target, timeout=Timeout(total=0.5))
+        assert 0.4 <= watch.elapsed < 2
+        assert not target.exists()
+        # A download that is done in time is complete.
+        done = await client.download("/file?size=40000", target, timeout=Timeout(total=5))
+        assert done.read_bytes() == server.file_bytes(40000)
+
+
+async def test_async_download_does_not_pause_longer_than_the_time_left(
+    server: LiveServer, tmp_path: Any
+) -> None:
+    policy = RetryPolicy(max_attempts=8, backoff_factor=0.4, jitter=False)
+    async with nextreq.AsyncClient(base_url=server.url, retries=policy) as client:
+        watch = Stopwatch()
+        with pytest.raises(nextreq.TransportError) as info:
+            await client.download(
+                "/file?size=50000&drop_after=1000&drops=99&key=apause",
+                tmp_path / "file.bin",
+                timeout=Timeout(total=1.2),
+            )
+        assert not isinstance(info.value, TotalTimeout)
+        assert watch.elapsed < 1.2
+        assert len(server.file_requests) == 2
+
+
+async def test_async_transport_body_is_checked_between_its_pieces() -> None:
+    async def body() -> Any:
+        for n in range(20):
+            await asyncio.sleep(0.05)
+            yield b"%d;" % n
+
+    async def handler(request: Request) -> Response:
+        return Response(200, stream=body())
+
+    async with nextreq.AsyncClient(transport=MockTransport(handler)) as client:
+        seen = []
+        timeout = Timeout(total=0.3)
+        async with client.stream("GET", "https://api.example.com/", timeout=timeout) as response:
+            with pytest.raises(TotalTimeout):
+                async for chunk in response.aiter_bytes():
+                    seen.append(chunk)
+        assert 0 < len(seen) < 10
 
 
 async def test_async_waiting_for_a_connection_counts(server: LiveServer) -> None:

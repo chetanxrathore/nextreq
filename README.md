@@ -235,8 +235,14 @@ started: the call returns the last response, or raises the last error, at once, 
 says more than a timeout would.
 
 `total` is off unless you give it, and a bare number (`timeout=10`) sets the four
-phases only. For a streamed response (`stream()`, `download()`) it covers the time
-until the headers arrive; the body is then bounded by `read`.
+phases only.
+
+A streamed body counts too. With `stream()` the clock keeps running while you read
+the body, and a read that comes too late raises `TotalTimeout`. `download()` is one
+call: the limit covers the whole file, including every time a broken connection is
+picked up again. So leave `total` off for a stream that is meant to stay open, such
+as a Server-Sent Events feed, or pass `timeout=nextreq.Timeout(total=None)` for that
+request.
 
 ### Retries
 
@@ -426,11 +432,29 @@ client = nextreq.AsyncClient(cache=cache)
 cache.hits, cache.revalidations, cache.misses
 ```
 
-The stored answer is used only after the request's retries have failed. Only `GET`
-and `HEAD` responses are stored, up to `max_size` (100 MiB; the least recently used
-go first). One `Cache` can serve several clients, sync and async, and a cache file can
-be shared between processes. The file holds URLs, response headers and bodies; request
-headers (credentials, cookies) and `Set-Cookie` are not written to it.
+The stored answer is used only after the request's retries have failed.
+
+Two things keep a busy program from asking the server more often than it has to:
+
+- **Identical requests share one fetch.** When several threads or tasks ask for the
+  same URL at the same moment, the first request goes to the server and the others
+  wait for its answer (`response.from_cache` is `True` for them, and `cache.shared`
+  counts them). Requests share only if they have the same credentials and cookies,
+  and only a response that may be stored is shared. `Cache(coalesce=False)` turns
+  this off.
+- **`stale-while-revalidate`.** A response that says
+  `Cache-Control: max-age=60, stale-while-revalidate=300` is returned at once for
+  five more minutes after its lifetime, while the client checks it with the server
+  in the background, so the next request finds a current one.
+  `Cache(stale_while_revalidate=300)` does the same for responses that do not carry
+  the directive, and `stale_while_revalidate=False` switches it off. The check runs
+  in a thread (`Client`) or a task (`AsyncClient`); if it fails, nothing changes and
+  the next request starts another.
+
+Only `GET` and `HEAD` responses are stored, up to `max_size` (100 MiB; the least
+recently used go first). One `Cache` can serve several clients, sync and async, and a
+cache file can be shared between processes. The file holds URLs, response headers and
+bodies; request headers (credentials, cookies) and `Set-Cookie` are not written to it.
 
 ### Pagination
 
@@ -476,6 +500,7 @@ never holds half a file, and an error status writes nothing.
   again, so two versions are never mixed. Without such a header there is nothing to
   check against, and the download also starts again.
 - `on_progress(bytes_on_disk, total_or_None)` reports progress.
+- `timeout=nextreq.Timeout(total=600)` gives the whole download ten minutes.
 
 `await aclient.download(...)` writes the file in a worker thread, and
 `nextreq.download(url, path)` needs no client.
@@ -821,11 +846,10 @@ Known gaps, in rough priority order:
 - **After `fork()`**, responses and WebSockets that were open in the parent cannot be
   used in the child, and forking while another thread is in the middle of a request
   is not supported (CPython itself warns about forking a multi-threaded process).
-- **The total timeout does not cover a streamed body.** With `stream()`,
-  `stream=True` and `download()` it ends when the response headers arrive. A custom
-  transport (`MockTransport`, `app=`) is not interrupted either: the time is checked
-  before each exchange, not during it. WebSocket handshakes are bounded by `connect`
-  and `read` only.
+- **The total timeout does not interrupt a custom transport** (`MockTransport`,
+  `app=`): the time is checked before each exchange and between the pieces of a
+  streamed body, not during them. WebSocket handshakes are bounded by `connect` and
+  `read` only.
 - **The circuit breaker counts failures in a row**, not a failure rate, and its state
   lives in the process: it is not shared between worker processes and starts closed
   after a restart.
@@ -834,9 +858,9 @@ Known gaps, in rough priority order:
   streamed response is read to its end before it is handed out, so an endless stream
   (a live SSE feed) cannot be recorded. Response bodies are written as they are.
 - **The cache stores complete bodies only.** A response read with `stream()` is served
-  from the cache if it is there, but is not put there. `stale-while-revalidate` is not
-  implemented, and several identical requests sent at the same moment each go to the
-  server.
+  from the cache if it is there, but is not put there, and other requests do not wait
+  for it. Requests share a fetch within one process: two processes that use the same
+  cache file each ask the server.
 - **Unix domain sockets are not available on Windows**; `uds=` raises
   `UnsupportedProtocol` there.
 

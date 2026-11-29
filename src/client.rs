@@ -1067,7 +1067,35 @@ where
     }
 }
 
+/// The end of a call's total timeout, kept with a streamed body so that
+/// reading the body counts against it too.
+#[derive(Clone, Copy)]
+struct TotalLimit {
+    at: tokio::time::Instant,
+    /// The limit as the caller gave it, for the error message.
+    total: Option<Duration>,
+}
+
 async fn next_chunk(
+    response: &mut reqwest::Response,
+    read_timeout: Option<Duration>,
+    limit: Option<TotalLimit>,
+) -> NxResult<Option<Bytes>> {
+    let Some(limit) = limit else {
+        return read_chunk(response, read_timeout).await;
+    };
+    // Checked first: a chunk that is already buffered would otherwise be handed
+    // out long after the time ran out, as long as the caller reads slowly.
+    if tokio::time::Instant::now() >= limit.at {
+        return Err(total_timeout_error(limit.total));
+    }
+    match tokio::time::timeout_at(limit.at, read_chunk(response, read_timeout)).await {
+        Ok(result) => result,
+        Err(_) => Err(total_timeout_error(limit.total)),
+    }
+}
+
+async fn read_chunk(
     response: &mut reqwest::Response,
     read_timeout: Option<Duration>,
 ) -> NxResult<Option<Bytes>> {
@@ -1096,9 +1124,10 @@ async fn next_chunk(
 async fn read_body(
     response: &mut reqwest::Response,
     read_timeout: Option<Duration>,
+    limit: Option<TotalLimit>,
 ) -> NxResult<Vec<Bytes>> {
     let mut chunks = Vec::new();
-    while let Some(chunk) = next_chunk(response, read_timeout).await? {
+    while let Some(chunk) = next_chunk(response, read_timeout, limit).await? {
         if !chunk.is_empty() {
             chunks.push(chunk);
         }
@@ -1110,7 +1139,8 @@ async fn read_body(
 ///
 /// Dropping the exchange cancels it: the connection slot is released and a
 /// request that is still in flight is abandoned. A streamed response is
-/// covered until its headers have arrived; the body is read afterwards.
+/// covered here until its headers have arrived; its body is read afterwards
+/// and carries the same limit with it (see [`StreamState`]).
 pub async fn execute(prepared: Prepared, stream: bool) -> NxResult<RawResponse> {
     let Some(deadline) = prepared.deadline else {
         return exchange(prepared, stream).await;
@@ -1149,7 +1179,7 @@ async fn exchange(prepared: Prepared, stream: bool) -> NxResult<RawResponse> {
         request,
         timeouts,
         ctx,
-        deadline: _,
+        deadline,
     } = prepared;
     let started = Instant::now();
     let permit = acquire_slot(&inner, timeouts.pool).await?;
@@ -1182,12 +1212,17 @@ async fn exchange(prepared: Prepared, stream: bool) -> NxResult<RawResponse> {
                 response,
                 _permit: permit,
                 read_timeout: timeouts.read,
+                limit: deadline.map(|at| TotalLimit {
+                    at,
+                    total: timeouts.total,
+                }),
             })),
         });
     }
 
     let body_started = Instant::now();
-    let body = read_body(&mut response, timeouts.read).await?;
+    // The caller's total timeout is already around this whole function.
+    let body = read_body(&mut response, timeouts.read, None).await?;
     drop(response);
     drop(permit);
     Ok(RawResponse {
@@ -1215,6 +1250,8 @@ pub struct StreamState {
     /// in-flight streams too.
     _permit: Option<OwnedSemaphorePermit>,
     read_timeout: Option<Duration>,
+    /// The call's total timeout, which keeps running while the body is read.
+    limit: Option<TotalLimit>,
 }
 
 type SharedStream = Arc<tokio::sync::Mutex<Option<StreamState>>>;
@@ -1224,7 +1261,7 @@ async fn stream_next(state: &SharedStream) -> NxResult<Option<Bytes>> {
     let Some(active) = guard.as_mut() else {
         return Ok(None);
     };
-    match next_chunk(&mut active.response, active.read_timeout).await {
+    match next_chunk(&mut active.response, active.read_timeout, active.limit).await {
         Ok(Some(chunk)) => Ok(Some(chunk)),
         Ok(None) => {
             *guard = None;
@@ -1242,7 +1279,7 @@ async fn stream_read_all(state: &SharedStream) -> NxResult<Vec<Bytes>> {
     let Some(mut active) = guard.take() else {
         return Ok(Vec::new());
     };
-    read_body(&mut active.response, active.read_timeout).await
+    read_body(&mut active.response, active.read_timeout, active.limit).await
 }
 
 /// How many chunks the pump may read ahead of the consumer.

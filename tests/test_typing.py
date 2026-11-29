@@ -249,6 +249,10 @@ def _static_only(engine: HttpClient, stream: ResponseStream, ws: WebSocket) -> N
 
     # The cache.
     cache = nextreq.Cache("http.db", max_size=1 << 20, default_ttl=300, stale_if_error=60.0)
+    nextreq.Cache(stale_while_revalidate=300, coalesce=False)
+    nextreq.Cache(stale_while_revalidate=False)
+    assert_type(cache.shared, int)
+    assert_type(cache.coalesce, bool)
     assert_type(Client(cache=cache).cache, nextreq.Cache | None)
     assert_type(Client(cache=True).get("https://example.com").from_cache, bool)
     assert_type(AsyncClient(cache=pathlib.Path("http.db")).cache, nextreq.Cache | None)

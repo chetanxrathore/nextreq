@@ -38,6 +38,7 @@ from .exceptions import (
     ResponseNotRead,
     StreamClosed,
     StreamConsumed,
+    TotalTimeout,
 )
 
 if TYPE_CHECKING:
@@ -1360,6 +1361,34 @@ def _line_decoder(response: Response, model: Any) -> Callable[[str], Any]:
     return decode
 
 
+def _overdue_check(request: Request | None) -> Callable[[], None] | None:
+    """A function that raises once the total timeout of the call is over.
+
+    For a body that a transport written in Python hands out piece by piece:
+    the engine watches the clock itself, such a transport cannot be
+    interrupted, so the time is checked between the pieces. ``None`` when the
+    call has no total timeout.
+    """
+    deadline = None if request is None else request._deadline
+    if deadline is None:
+        return None
+
+    def check() -> None:
+        if time.perf_counter() >= deadline:
+            timeout = request.timeout if request is not None else None
+            limit = (
+                f" of {timeout.total:.3f}s"
+                if isinstance(timeout, Timeout) and timeout.total
+                else ""
+            )
+            raise TotalTimeout(
+                f"timed out: the call did not finish within its total timeout{limit}",
+                request=request,
+            )
+
+    return check
+
+
 class Response:
     """An HTTP response.
 
@@ -1668,7 +1697,10 @@ class Response:
                     raise RuntimeError(
                         "This response has an async byte stream; use `aiter_bytes()` / `aread()`."
                     )
+                overdue = _overdue_check(self.request)
                 for chunk in stream:
+                    if overdue is not None:
+                        overdue()
                     if chunk:
                         yield chunk
             self._exhausted = True
@@ -1786,12 +1818,17 @@ class Response:
                     yield piece
             elif self._stream is not None:
                 stream = self._stream
+                overdue = _overdue_check(self.request)
                 if isinstance(stream, AsyncIterable):
                     async for chunk in stream:
+                        if overdue is not None:
+                            overdue()
                         if chunk:
                             yield chunk
                 else:
                     for chunk in stream:
+                        if overdue is not None:
+                            overdue()
                         if chunk:
                             yield chunk
             self._exhausted = True

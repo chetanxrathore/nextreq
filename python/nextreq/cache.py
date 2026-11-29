@@ -17,9 +17,11 @@ import os
 import re
 import threading
 import time
+import weakref
 from collections import OrderedDict
+from collections.abc import Callable
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, Any, Final, Union
+from typing import TYPE_CHECKING, Any, Final, Literal, Union
 
 from .models import URL, Headers, Request, Response
 
@@ -71,6 +73,10 @@ _NOT_STORED: Final = frozenset(
 _NOT_UPDATED: Final = _NOT_STORED | {"content-length", "content-encoding", "content-range"}
 _HEURISTIC_FRACTION: Final = 0.1
 _HEURISTIC_LIMIT: Final = 86400.0
+_DEFAULT_VARY: Final = ("authorization",)
+_MAX_ALONE: Final = 2048
+"""URLs remembered as answering with responses that cannot be stored. Requests
+for them are not held back to share a fetch: there would be nothing to share."""
 
 _DIRECTIVE = re.compile(r'\s*([^=,\s]+)\s*(?:=\s*("(?:[^"\\]|\\.)*"|[^,]*))?\s*(?:,|$)')
 
@@ -218,10 +224,38 @@ class _Entry:
         return initial + max(0.0, now - self.response_time)
 
 
+_FlightName = tuple[str, str, Union[str, None]]
+"""What makes two requests ask for the same response: the method and URL, the
+values of the headers the response varies by, and the cookies."""
+
+
+class _Flight:
+    """A request that is on its way, and the requests that wait for its answer."""
+
+    __slots__ = ("done", "entry", "name", "wakers")
+
+    def __init__(self, name: _FlightName) -> None:
+        self.name = name
+        self.done = False
+        self.entry: _Entry | None = None
+        """What the request brought back and stored, for those that waited."""
+        self.wakers: list[Callable[[], None]] = []
+
+
 class _Plan:
     """What the cache decided for one request, carried through the exchange."""
 
-    __slots__ = ("added", "entry", "key", "request_time", "response")
+    __slots__ = (
+        "added",
+        "entry",
+        "flight",
+        "key",
+        "plain",
+        "refresh",
+        "request_time",
+        "response",
+        "vary",
+    )
 
     def __init__(self, key: str, request_time: float) -> None:
         self.key = key
@@ -233,6 +267,16 @@ class _Plan:
         self.added: list[str] = []
         """Validation headers this plan put on the request. The client takes
         them off again when the exchange is over, however it ends."""
+        self.plain = False
+        """The request asks nothing special of the cache (no ``Cache-Control``
+        of its own), so a response fetched for an identical request will do."""
+        self.vary: tuple[str, ...] = _DEFAULT_VARY
+        """The request headers that responses stored for this URL depend on."""
+        self.flight: _Flight | None = None
+        """Set while this request is the one that others wait for."""
+        self.refresh: _FlightName | None = None
+        """Set when ``response`` is past its lifetime and the client is to
+        check it with the server in the background (stale-while-revalidate)."""
 
     def restore(self, request: Request) -> None:
         headers = request.headers
@@ -352,12 +396,17 @@ class _SQLiteStore:
         self._touch_interval = _TOUCH_INTERVAL
         self._pid = -1
         self._db: Any = None
+        self._closed = False
         # Connections opened before a fork(). They must not be used or closed
         # in the child, so they are only kept from being collected.
         self._inherited: list[Any] = []
         self._connect()
 
     def _connect(self) -> Any:
+        if self._closed:
+            # Not opened again: a request that is still under way when its
+            # client closes the cache must not leave the file open behind it.
+            raise self._sqlite.ProgrammingError("the cache file is closed")
         pid = os.getpid()
         if self._db is not None:
             if pid == self._pid:
@@ -524,6 +573,7 @@ class _SQLiteStore:
         return int(row[0]), int(row[1])
 
     def close(self) -> None:
+        self._closed = True
         db, self._db = self._db, None
         if db is None:
             return
@@ -560,6 +610,11 @@ class Cache:
     ``Cache-Control: no-cache`` with a request to check with the server
     first, or ``no-store`` to leave the cache out of it.
 
+    Requests for the same response that are made at the same moment share
+    one fetch, and a response that carries ``stale-while-revalidate`` is
+    returned at once while it is checked in the background (see ``coalesce``
+    and ``stale_while_revalidate``).
+
     Args:
         path: a file to keep the responses in (SQLite), so they outlive the
             process and can be shared between processes. ``None`` keeps them
@@ -579,6 +634,16 @@ class Cache:
             500, 502, 503 or 504, after the request's retries. A
             ``stale-if-error`` directive of the response or request takes
             precedence. Default: never.
+        stale_while_revalidate: seconds past its lifetime that a stored
+            response is returned at once, while the client checks it with the
+            server in the background so that the next request finds a current
+            one. A ``stale-while-revalidate`` directive of the response takes
+            precedence. Default ``None``: only responses that carry the
+            directive are treated this way. ``False`` switches it off: every
+            response past its lifetime is checked before it is returned.
+        coalesce: let requests for the same response that are made at the same
+            moment share one fetch: the first goes to the server and the
+            others wait for its answer. Default ``True``.
 
     One ``Cache`` can be given to several clients, sync or async, in any
     number of threads. Responses are kept apart by their ``Authorization``
@@ -594,6 +659,8 @@ class Cache:
         default_ttl: float | None = None,
         heuristic: bool = False,
         stale_if_error: float | None = None,
+        stale_while_revalidate: float | Literal[False] | None = None,
+        coalesce: bool = True,
     ) -> None:
         if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size <= 0:
             raise ValueError("max_size must be a positive number of bytes")
@@ -605,19 +672,38 @@ class Cache:
             raise ValueError("default_ttl must be a number of seconds >= 0")
         if stale_if_error is not None and not stale_if_error >= 0:
             raise ValueError("stale_if_error must be a number of seconds >= 0")
+        if stale_while_revalidate is True or (
+            stale_while_revalidate is not None
+            and stale_while_revalidate is not False
+            and not stale_while_revalidate >= 0
+        ):
+            raise ValueError("stale_while_revalidate must be a number of seconds >= 0, or False")
         self.path: Final = None if path is None else os.path.expanduser(os.fspath(path))
         self.max_size: Final = max_size
         self.max_entry_size: Final = max_entry_size
         self.default_ttl: Final = default_ttl
         self.heuristic: Final = heuristic
         self.stale_if_error: Final = stale_if_error
+        self.stale_while_revalidate: Final = stale_while_revalidate
+        self.coalesce: Final = bool(coalesce)
         self.hits = 0
         """Responses served from the store without asking the server."""
         self.revalidations = 0
         """Stored responses the server confirmed with a ``304``."""
         self.misses = 0
         """Requests that needed a full response from the server."""
+        self.shared = 0
+        """Requests answered by the response an identical request, made a
+        moment earlier, was already fetching. They are counted in ``hits`` too."""
         self._lock = threading.Lock()
+        # Requests on their way, by what they ask for. Guarded by its own lock,
+        # which is never held while the store (possibly a file) is used.
+        self._flights: dict[_FlightName, _Flight] = {}
+        self._flights_lock = threading.Lock()
+        self._alone: OrderedDict[str, None] = OrderedDict()
+        # Responses being checked in the background. Guarded by `_lock`.
+        self._refreshing: set[_FlightName] = set()
+        _caches.add(self)
         self._clock = time.time
         self._store: _MemoryStore | _SQLiteStore = (
             _MemoryStore(max_size) if self.path is None else _SQLiteStore(self.path, max_size)
@@ -637,8 +723,12 @@ class Cache:
         directives = _directives(request.headers.get("cache-control"))
         return None if "no-store" in directives else directives
 
-    def _plan(self, request: Request) -> _Plan | None:
-        """Decide how to answer ``request``. ``None``: the cache stays out of it."""
+    def _plan(self, request: Request, background: bool = False) -> _Plan | None:
+        """Decide how to answer ``request``. ``None``: the cache stays out of it.
+
+        ``background`` says that the client can check a response with the
+        server after it has been returned (stale-while-revalidate).
+        """
         directives = self._applies(request)
         if directives is None:
             return None
@@ -647,13 +737,31 @@ class Cache:
         started = time.perf_counter()
         now = self._clock()
         plan = _Plan(_key(method, request.url._url), now)
+        plan.plain = not directives and "pragma" not in headers
         with self._lock:
-            entry = self._find(plan.key, headers)
-            if entry is not None:
+            entry = None
+            known = self._store.vary_sets(plan.key)
+            for names in known:
+                entry = self._store.get(plan.key, _variant(names, headers))
+                if entry is not None:
+                    break
+            if entry is None:
+                if known:
+                    plan.vary = known[0]
+            else:
                 age = entry.age(now)
                 if self._servable(entry, headers, directives, age):
                     self.hits += 1
                     plan.response = self._respond(entry, request, age, started)
+                    return plan
+                if background and plan.plain and self._while_revalidating(entry, age):
+                    self.hits += 1
+                    plan.response = self._respond(entry, request, age, started)
+                    check = (plan.key, entry.variant, headers.get("cookie"))
+                    if check not in self._refreshing:
+                        # One check at a time, however many requests come in.
+                        self._refreshing.add(check)
+                        plan.refresh = check
                     return plan
         if "only-if-cached" in directives:
             plan.response = Response(504, request=request)
@@ -678,21 +786,126 @@ class Cache:
                 self._invalidate(request, response)
             return response
         entry = plan.entry
+        flight = plan.flight
         now = self._clock()
         with self._lock:
             if entry is not None and status == 304:
                 entry = self._refresh(plan, entry, response, now)
                 self.revalidations += 1
+                if flight is not None:
+                    flight.entry = entry
                 return self._respond(entry, request, entry.age(now), None, response)
             self.misses += 1
             fresh = self._entry_for(request, response, plan.request_time, now)
             if fresh is not None:
                 self._store.put(plan.key, fresh)
+                if flight is not None:
+                    flight.entry = fresh
             elif entry is not None and status not in STALE_ERROR_STATUSES:
                 # Replaced by a response that may not be stored. A server error
                 # replaces nothing: the stored response may have to stand in.
                 self._store.delete(plan.key, entry.variant)
+        if fresh is None:
+            if flight is not None and status < 500:
+                self._remember_alone(plan.key, True)
+        elif plan.key in self._alone:
+            self._remember_alone(plan.key, False)
         return response
+
+    # -- requests that share one fetch --------------------------------------
+
+    def _board(self, plan: _Plan, request: Request, lead: bool) -> _Flight | None:
+        """Find the request that is already fetching what ``plan`` needs.
+
+        Returns it, for the caller to wait for. Returns ``None`` when there is
+        none: the caller then goes to the server itself, and with ``lead`` it
+        becomes the request that later ones wait for (``plan.flight`` is set,
+        and the caller must call :meth:`_land` however its exchange ends).
+        """
+        entry = plan.entry
+        headers = request.headers
+        variant = entry.variant if entry is not None else _variant(plan.vary, headers)
+        name = (plan.key, variant, headers.get("cookie"))
+        with self._flights_lock:
+            flight = self._flights.get(name)
+            if flight is not None:
+                # A request with wishes of its own (`Cache-Control: max-age=0`,
+                # say) does not settle for the answer to another request.
+                return flight if plan.plain else None
+            if lead and plan.key not in self._alone:
+                plan.flight = self._flights[name] = _Flight(name)
+        return None
+
+    def _land(self, plan: _Plan) -> None:
+        """The request that others wait for is over: let them go on."""
+        flight = plan.flight
+        if flight is None:
+            return
+        plan.flight = None
+        with self._flights_lock:
+            if self._flights.get(flight.name) is flight:
+                del self._flights[flight.name]
+            flight.done = True
+            wakers, flight.wakers = flight.wakers, []
+        for wake in wakers:
+            wake()
+
+    def _watch(self, flight: _Flight, wake: Callable[[], None]) -> bool:
+        """Have ``wake`` called, from whatever thread, when the flight is over.
+
+        ``False`` when it is over already: ``wake`` will not be called.
+        """
+        with self._flights_lock:
+            if flight.done:
+                return False
+            flight.wakers.append(wake)
+            return True
+
+    def _wait(self, flight: _Flight, timeout: float | None) -> bool:
+        """Block until the flight is over. ``False`` if ``timeout`` ran out first."""
+        landed = threading.Event()
+        if not self._watch(flight, landed.set):
+            return True
+        if timeout is not None:
+            return landed.wait(timeout)
+        while not landed.wait(1.0):  # in slices, so that Ctrl-C is noticed everywhere
+            pass
+        return True
+
+    def _shared(self, flight: _Flight, request: Request, started: float) -> Response | None:
+        """The answer for a request that waited for ``flight``, if it brought one."""
+        entry = flight.entry
+        if entry is None:
+            return None  # it failed, or its response may not be stored
+        if entry.variant != _variant(entry.vary, request.headers):
+            # The response turned out to depend on a header (`Vary`) in which
+            # this request differs from the one that fetched it.
+            return None
+        with self._lock:
+            self.hits += 1
+            self.shared += 1
+        return self._respond(entry, request, entry.age(self._clock()), started)
+
+    def _remember_alone(self, key: str, alone: bool) -> None:
+        with self._flights_lock:
+            if not alone:
+                self._alone.pop(key, None)
+                return
+            self._alone[key] = None
+            self._alone.move_to_end(key)
+            while len(self._alone) > _MAX_ALONE:
+                self._alone.popitem(last=False)
+
+    def _refreshed(self, name: _FlightName) -> None:
+        """The background check of a stored response is over, however it went."""
+        with self._lock:
+            self._refreshing.discard(name)
+
+    def _after_fork(self) -> None:
+        # The requests and checks under way belong to threads of the parent.
+        self._flights = {}
+        self._flights_lock = threading.Lock()
+        self._refreshing = set()
 
     def _fallback(self, request: Request | None) -> Response | None:
         """A stored response to return in place of a failed request, if one may be.
@@ -783,6 +996,23 @@ class Cache:
         if window is None:
             return False
         return entry.age(now) - self._lifetime(entry) <= window
+
+    def _while_revalidating(self, entry: _Entry, age: float) -> bool:
+        """May the stored response be returned now and checked afterwards?"""
+        default = self.stale_while_revalidate
+        if default is False:
+            return False
+        stored = entry.directives
+        if "must-revalidate" in stored or "no-cache" in stored:
+            return False
+        window: float | None
+        if "stale-while-revalidate" in stored:
+            window = _seconds(stored["stale-while-revalidate"])
+        else:
+            window = default
+        if not window:
+            return False
+        return age - self._lifetime(entry) <= window
 
     def _entry_for(
         self, request: Request, response: Response, request_time: float, now: float
@@ -907,7 +1137,10 @@ class Cache:
             return self._store.stats()[0]
 
     def close(self) -> None:
-        """Release the cache file. An in-memory cache forgets its responses."""
+        """Release the cache file; after that it stores and finds nothing.
+
+        An in-memory cache forgets its responses.
+        """
         with self._lock:
             self._store.close()
 
@@ -921,6 +1154,17 @@ class Cache:
         where = "memory" if self.path is None else repr(self.path)
         return f"<Cache {where} hits={self.hits} misses={self.misses}>"
 
+
+_caches: weakref.WeakSet[Cache] = weakref.WeakSet()
+
+
+def _forget_in_child() -> None:
+    for cache in list(_caches):
+        cache._after_fork()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_in_child)
 
 CacheTypes = Union[bool, str, "os.PathLike[str]", Cache, None]
 

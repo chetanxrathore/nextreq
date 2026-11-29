@@ -279,8 +279,8 @@ class LiveServer:
     async def document(self, request: web.Request) -> web.Response:
         """A cacheable document with an ``ETag``.
 
-        Query: ``max_age`` for ``Cache-Control``; ``vary`` for ``Vary``;
-        ``fail`` to answer 503. A matching ``If-None-Match`` is answered with
+        Query: ``max_age`` for ``Cache-Control`` (with ``swr`` for its
+        ``stale-while-revalidate``); ``vary`` for ``Vary``; ``fail`` to answer 503. A matching ``If-None-Match`` is answered with
         304. Any other method than ``GET`` publishes a new version.
         """
         query = request.query
@@ -296,6 +296,8 @@ class LiveServer:
         headers = {"ETag": etag}
         if "max_age" in query:
             headers["Cache-Control"] = f"max-age={query['max_age']}"
+            if "swr" in query:
+                headers["Cache-Control"] += f", stale-while-revalidate={query['swr']}"
         if "vary" in query:
             headers["Vary"] = query["vary"]
         if request.headers.get("If-None-Match") == etag:
