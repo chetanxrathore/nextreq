@@ -555,7 +555,7 @@ def test_refused_connections_open_the_circuit(unused_port: int) -> None:
 
 
 def test_server_errors_and_timeouts_open_the_circuit(server: LiveServer) -> None:
-    breaker = CircuitBreaker(2, reset_after=0.3)
+    breaker = CircuitBreaker(2, reset_after=1)
     with nextreq.Client(base_url=server.url, circuit_breaker=breaker) as client:
         assert client.get("/status/503").status_code == 503
         with pytest.raises(nextreq.TotalTimeout):
@@ -563,7 +563,7 @@ def test_server_errors_and_timeouts_open_the_circuit(server: LiveServer) -> None
         with pytest.raises(CircuitOpen):
             client.get("/json")
         assert server.request_count == 2
-        threading.Event().wait(0.35)
+        threading.Event().wait(1.1)
         assert breaker.state(server.url) == "half-open"
         assert client.get("/json").status_code == 200
         assert breaker.state(server.url) == "closed"

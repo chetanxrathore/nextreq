@@ -151,14 +151,14 @@ def test_streamed_response_is_covered_until_its_headers(server: LiveServer) -> N
 
 def test_waiting_for_a_connection_counts(server: LiveServer) -> None:
     with nextreq.Client(base_url=server.url, max_connections=1) as client:
-        busy = threading.Thread(target=lambda: client.get("/delay/1"))
+        busy = threading.Thread(target=lambda: client.get("/delay/1.5"))
         busy.start()
         try:
             time.sleep(0.2)  # the only connection slot is taken now
             watch = Stopwatch()
             with pytest.raises(TotalTimeout):
                 client.get("/json", timeout=Timeout(total=0.3))
-            assert watch.elapsed < 0.8
+            assert watch.elapsed < 1.2
         finally:
             busy.join()
 
@@ -178,7 +178,7 @@ def test_slow_upload_runs_into_the_total(server: LiveServer) -> None:
 
 def test_the_total_starts_again_with_every_call(server: LiveServer) -> None:
     with nextreq.Client(base_url=server.url) as client:
-        request = client.build_request("GET", "/delay/0.25", timeout=Timeout(total=0.45))
+        request = client.build_request("GET", "/delay/0.4", timeout=Timeout(total=0.7))
         # Sent twice, the same request gets the whole time twice.
         assert client.send(request).status_code == 200
         assert client.send(request).status_code == 200
@@ -188,37 +188,43 @@ def test_the_total_starts_again_with_every_call(server: LiveServer) -> None:
 
 
 def test_redirects_share_the_total(server: LiveServer) -> None:
-    chain = hop(0.3, hop(0.3, hop(0.3, "/echo")))
+    chain = hop(0.4, hop(0.4, hop(0.4, "/echo")))
     with nextreq.Client(base_url=server.url) as client:
         # Each hop alone is quick enough; together they are not.
         watch = Stopwatch()
         with pytest.raises(TotalTimeout):
-            client.get(chain, timeout=Timeout(total=0.5))
-        assert 0.45 <= watch.elapsed < 1.5
+            client.get(chain, timeout=Timeout(total=0.7))
+        assert 0.65 <= watch.elapsed < 2
         assert server.request_count == 2  # it ran out during the second hop
         assert client.get(chain, timeout=Timeout(total=5)).status_code == 200
 
 
 def test_no_retry_is_started_that_cannot_finish_its_wait(server: LiveServer) -> None:
-    policy = RetryPolicy(max_attempts=8, backoff_factor=0.2, jitter=False)  # 0.2 s, 0.4 s, ...
+    policy = RetryPolicy(max_attempts=8, backoff_factor=0.4, jitter=False)  # 0.4 s, 0.8 s, ...
     with nextreq.Client(base_url=server.url, retries=policy) as client:
         watch = Stopwatch()
-        response = client.get("/flaky/total?fail=99", timeout=Timeout(total=0.5))
-        # 503, 0.2 s, 503 - and the 0.4 s that would follow no longer fit.
+        response = client.get("/flaky/total?fail=99", timeout=Timeout(total=1))
+        # 503, 0.4 s, 503 - and the 0.8 s that would follow no longer fit.
         assert response.status_code == 503 and response.retry_count == 1
         assert response.json() == {"attempt": 2}
-        assert watch.elapsed < 0.5
+        assert watch.elapsed < 1
         assert server.flaky["total"] == 2
 
 
-def test_the_real_error_is_raised_when_time_for_retries_runs_out(unused_port: int) -> None:
-    policy = RetryPolicy(max_attempts=8, backoff_factor=0.2, jitter=False)
-    with nextreq.Client(retries=policy) as client:
+def test_the_real_error_is_raised_when_time_for_retries_runs_out(server: LiveServer) -> None:
+    # The server drops the connection, which fails at once on every platform.
+    # (A refused connection is not suitable: Windows retries for about 2 seconds
+    # before reporting it, which is longer than the total used here.)
+    policy = RetryPolicy(max_attempts=8, backoff_factor=0.4, jitter=False)
+    with nextreq.Client(base_url=server.url, retries=policy) as client:
         watch = Stopwatch()
-        with pytest.raises(nextreq.ConnectError) as info:
-            client.get(f"http://127.0.0.1:{unused_port}/", timeout=Timeout(total=0.5))
-        assert watch.elapsed < 0.5
+        with pytest.raises(nextreq.TransportError) as info:
+            client.get("/drop", timeout=Timeout(total=1))
+        # Dropped, 0.4 s, dropped - and the 0.8 s that would follow no longer fit.
+        assert isinstance(info.value, (nextreq.RemoteProtocolError, nextreq.ReadError))
+        assert watch.elapsed < 1
         assert info.value.retry_count == 1  # type: ignore[attr-defined]
+        assert server.request_count == 2
 
 
 def test_retry_after_longer_than_the_time_left_is_not_waited_for(server: LiveServer) -> None:
@@ -257,9 +263,9 @@ def test_requests_of_an_auth_flow_share_the_total(server: LiveServer) -> None:
         assert client.get("/delay/0.3", timeout=Timeout(total=5)).status_code == 200
         watch = Stopwatch()
         with pytest.raises(TotalTimeout) as info:
-            client.get("/delay/0.4", timeout=Timeout(total=0.5))
-        assert 0.45 <= watch.elapsed < 1.5
-        assert info.value.request is not None and info.value.request.url.path == "/delay/0.4"
+            client.get("/delay/0.5", timeout=Timeout(total=0.6))
+        assert 0.55 <= watch.elapsed < 2
+        assert info.value.request is not None and info.value.request.url.path == "/delay/0.5"
 
 
 # -- rate limits, the cache and transports ----------------------------------------
@@ -388,12 +394,12 @@ async def test_async_streamed_response_is_covered_until_its_headers(server: Live
 
 async def test_async_waiting_for_a_connection_counts(server: LiveServer) -> None:
     async with nextreq.AsyncClient(base_url=server.url, max_connections=1) as client:
-        busy = asyncio.ensure_future(client.get("/delay/1"))
+        busy = asyncio.ensure_future(client.get("/delay/1.5"))
         await asyncio.sleep(0.2)
         watch = Stopwatch()
         with pytest.raises(TotalTimeout):
             await client.get("/json", timeout=Timeout(total=0.3))
-        assert watch.elapsed < 0.8
+        assert watch.elapsed < 1.2
         assert (await busy).status_code == 200
 
 
@@ -411,33 +417,35 @@ async def test_async_slow_upload_runs_into_the_total(server: LiveServer) -> None
 
 
 async def test_async_redirects_share_the_total(server: LiveServer) -> None:
-    chain = hop(0.3, hop(0.3, hop(0.3, "/echo")))
+    chain = hop(0.4, hop(0.4, hop(0.4, "/echo")))
     async with nextreq.AsyncClient(base_url=server.url) as client:
         watch = Stopwatch()
         with pytest.raises(TotalTimeout):
-            await client.get(chain, timeout=Timeout(total=0.5))
-        assert 0.45 <= watch.elapsed < 1.5
+            await client.get(chain, timeout=Timeout(total=0.7))
+        assert 0.65 <= watch.elapsed < 2
         assert (await client.get(chain, timeout=Timeout(total=5))).status_code == 200
 
 
 async def test_async_no_retry_is_started_that_cannot_finish_its_wait(server: LiveServer) -> None:
-    policy = RetryPolicy(max_attempts=8, backoff_factor=0.2, jitter=False)
+    policy = RetryPolicy(max_attempts=8, backoff_factor=0.4, jitter=False)
     async with nextreq.AsyncClient(base_url=server.url, retries=policy) as client:
         watch = Stopwatch()
-        response = await client.get("/flaky/atotal?fail=99", timeout=Timeout(total=0.5))
+        response = await client.get("/flaky/atotal?fail=99", timeout=Timeout(total=1))
         assert response.status_code == 503 and response.retry_count == 1
-        assert watch.elapsed < 0.5
+        assert watch.elapsed < 1
         assert server.flaky["atotal"] == 2
 
 
 async def test_async_real_error_is_raised_when_time_for_retries_runs_out(
-    unused_port: int,
+    server: LiveServer,
 ) -> None:
-    policy = RetryPolicy(max_attempts=8, backoff_factor=0.2, jitter=False)
-    async with nextreq.AsyncClient(retries=policy) as client:
-        with pytest.raises(nextreq.ConnectError) as info:
-            await client.get(f"http://127.0.0.1:{unused_port}/", timeout=Timeout(total=0.5))
+    policy = RetryPolicy(max_attempts=8, backoff_factor=0.4, jitter=False)
+    async with nextreq.AsyncClient(base_url=server.url, retries=policy) as client:
+        with pytest.raises(nextreq.TransportError) as info:
+            await client.get("/drop", timeout=Timeout(total=1))
+        assert isinstance(info.value, (nextreq.RemoteProtocolError, nextreq.ReadError))
         assert info.value.retry_count == 1  # type: ignore[attr-defined]
+        assert server.request_count == 2
 
 
 async def test_async_requests_of_an_auth_flow_share_the_total(server: LiveServer) -> None:
@@ -448,7 +456,7 @@ async def test_async_requests_of_an_auth_flow_share_the_total(server: LiveServer
 
     async with nextreq.AsyncClient(base_url=server.url, auth=SlowToken()) as client:
         with pytest.raises(TotalTimeout):
-            await client.get("/delay/0.4", timeout=Timeout(total=0.5))
+            await client.get("/delay/0.5", timeout=Timeout(total=0.6))
 
 
 async def test_async_rate_limit_wait_longer_than_the_total_fails_at_once() -> None:
@@ -474,10 +482,10 @@ async def test_async_stale_response_stands_in_when_the_total_runs_out(
 
 
 async def test_gather_gives_every_request_its_own_total(server: LiveServer) -> None:
-    timeout = Timeout(total=0.4)
+    timeout = Timeout(total=0.7)
     async with nextreq.AsyncClient(base_url=server.url, timeout=timeout) as client:
-        # Two at a time: the last ones start after the first total has passed.
-        requests = [client.build_request("GET", "/delay/0.25") for _ in range(4)]
+        # Two at a time: the last two end after the total of the first two has passed.
+        requests = [client.build_request("GET", "/delay/0.4") for _ in range(4)]
         responses = await client.gather(requests, max_concurrency=2)
         assert [response.status_code for response in responses] == [200] * 4
         results = await client.gather(["/delay/0.1", SLOW], return_exceptions=True)

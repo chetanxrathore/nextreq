@@ -1106,7 +1106,6 @@ async fn read_body(
     Ok(chunks)
 }
 
-/// Run one request. Pure Rust: safe to call from any Tokio worker.
 /// Run one exchange, giving up when the caller's total timeout runs out.
 ///
 /// Dropping the exchange cancels it: the connection slot is released and a
@@ -1143,6 +1142,7 @@ fn deadline_in(seconds: f64) -> Option<tokio::time::Instant> {
     tokio::time::Instant::now().checked_add(span)
 }
 
+/// Run one request. Pure Rust: safe to call from any Tokio worker.
 async fn exchange(prepared: Prepared, stream: bool) -> NxResult<RawResponse> {
     let Prepared {
         inner,
