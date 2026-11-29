@@ -715,7 +715,10 @@ def test_threads_share_one_client(client: nextreq.Client, server: LiveServer) ->
     assert not errors
     assert sorted(results) == sorted(list(range(8)) * 10)
     assert server.max_inflight > 1, "threads should have run requests in parallel"
-    assert len(server.peers) <= 8
+    # Connections are reused: 80 requests need about one connection per thread.
+    # Not exactly one. Now and then a thread sends its next request before the
+    # connection of its last one is back in the pool, and a ninth is opened.
+    assert len(server.peers) <= 12
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGALRM is POSIX-only")
