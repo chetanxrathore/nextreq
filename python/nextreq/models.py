@@ -13,7 +13,9 @@ import json as _json
 import mimetypes
 import os
 import re
+import shlex
 import stat
+import tempfile
 import time
 from collections.abc import (
     AsyncGenerator,
@@ -28,7 +30,7 @@ from collections.abc import (
 )
 from email.utils import parsedate_to_datetime
 from http import HTTPStatus
-from typing import IO, TYPE_CHECKING, Any, Final, TypeVar, Union, overload
+from typing import IO, TYPE_CHECKING, Any, Final, Literal, TypeVar, Union, overload
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 from ._nextreq import ResponseStream, SSEEvent, SSEParser, Timeout, is_public_suffix
@@ -488,6 +490,67 @@ def parse_set_cookie(header: str) -> tuple[str, str, dict[str, str]] | None:
     return name, value, attributes
 
 
+_COOKIE_FILE_VERSION: Final = 1
+_NETSCAPE_HEADER: Final = "# Netscape HTTP Cookie File"
+
+
+def _read_cookie_file(text: str, name: str) -> list[_Cookie]:
+    """The cookies in the text of a cookie file, in either format."""
+    if text.lstrip().startswith("{"):
+        try:
+            document = _json.loads(text)
+            if document.get("nextreq_cookies") != _COOKIE_FILE_VERSION:
+                raise ValueError("not a nextreq cookie file of this version")
+            return [
+                _Cookie(
+                    str(item["name"]),
+                    str(item["value"]),
+                    str(item.get("domain", "")).lower().lstrip("."),
+                    str(item.get("path", "/")),
+                    host_only=bool(item.get("host_only", False)),
+                    secure=bool(item.get("secure", False)),
+                    expires=None if item.get("expires") is None else float(item["expires"]),
+                )
+                for item in document["cookies"]
+            ]
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise ValueError(f"{name} is not a cookie file that nextreq can read: {exc}") from None
+    cookies: list[_Cookie] = []
+    for number, line in enumerate(text.splitlines(), 1):
+        # curl marks an HttpOnly cookie by this prefix on an otherwise normal line.
+        line = line.removeprefix("#HttpOnly_")
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) == 6:
+            fields.append("")  # a cookie with an empty value
+        if len(fields) != 7:
+            raise ValueError(
+                f"{name} is not a cookie file that nextreq can read: "
+                f"line {number} does not have the 7 tab-separated fields of a cookies.txt"
+            )
+        domain, subdomains, path, secure, expires, cookie_name, value = fields
+        try:
+            moment = float(expires or 0)
+        except ValueError:
+            raise ValueError(
+                f"{name} is not a cookie file that nextreq can read: "
+                f"line {number} has no expiry time in its fifth field"
+            ) from None
+        cookies.append(
+            _Cookie(
+                cookie_name,
+                value,
+                domain.lower().lstrip("."),
+                path or "/",
+                host_only=subdomains.upper() != "TRUE",
+                secure=secure.upper() == "TRUE",
+                expires=moment or None,  # 0 marks a cookie that ends with the session
+            )
+        )
+    return cookies
+
+
 class Cookies(MutableMapping[str, str]):
     """A persistent cookie jar with domain / path / secure / expiry matching.
 
@@ -607,6 +670,120 @@ class Cookies(MutableMapping[str, str]):
             return None
         matched.sort(key=lambda c: len(c.path), reverse=True)
         return "; ".join(f"{c.name}={c.value}" for c in matched)
+
+    def save(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        format: Literal["json", "netscape"] | None = None,
+    ) -> None:
+        """Write the cookies to a file, for :meth:`load` to read back later.
+
+        ::
+
+            client.cookies.save("session.json")     # at the end of one run
+            client.cookies.load("session.json")     # at the start of the next
+
+        Args:
+            format: ``"json"`` keeps everything the jar knows. ``"netscape"``
+                writes the ``cookies.txt`` format that curl, wget and browser
+                extensions read; it cannot hold a cookie without a domain
+                (one set by hand for every host), so those are left out.
+                Default: ``"netscape"`` for a path ending in ``.txt``,
+                otherwise ``"json"``.
+
+        Cookies that have expired are not written. The file is created
+        readable by its owner only, because it holds what a login returned,
+        and it replaces an older file in one step.
+        """
+        target = os.fspath(path)
+        if format is None:
+            format = "netscape" if target.lower().endswith(".txt") else "json"
+        cookies = self._live()  # in the order they were set, which a reload keeps
+        if format == "json":
+            text = _json.dumps(
+                {
+                    "nextreq_cookies": _COOKIE_FILE_VERSION,
+                    "cookies": [
+                        {
+                            "name": c.name,
+                            "value": c.value,
+                            "domain": c.domain,
+                            "path": c.path,
+                            "host_only": c.host_only,
+                            "secure": c.secure,
+                            "expires": c.expires,
+                        }
+                        for c in cookies
+                    ],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+            text += "\n"
+        elif format == "netscape":
+            lines = [_NETSCAPE_HEADER, "# Written by nextreq. Edit at your own risk.", ""]
+            for c in cookies:
+                if not c.domain or any(part in c.name + c.value for part in "\t\r\n"):
+                    continue  # not expressible in this format
+                lines.append(
+                    "\t".join(
+                        (
+                            c.domain if c.host_only else "." + c.domain,
+                            "FALSE" if c.host_only else "TRUE",
+                            c.path or "/",
+                            "TRUE" if c.secure else "FALSE",
+                            "0" if c.expires is None else str(int(c.expires)),
+                            c.name,
+                            c.value,
+                        )
+                    )
+                )
+            text = "\n".join(lines) + "\n"
+        else:
+            raise ValueError('format must be "json" or "netscape"')
+        directory = os.path.dirname(target) or "."
+        os.makedirs(directory, exist_ok=True)
+        # A temporary file is created with mode 0600; replacing the old file
+        # with it means a reader never sees half a file.
+        handle, temporary = tempfile.mkstemp(dir=directory, prefix=".cookies-", suffix=".tmp")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as file:
+                file.write(text)
+            os.replace(temporary, target)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+
+    def load(self, path: str | os.PathLike[str], *, missing_ok: bool = False) -> None:
+        """Add the cookies from a file written by :meth:`save`, or a ``cookies.txt``.
+
+        The format is recognised from the content. Cookies in the file
+        replace cookies of the same name, domain and path in the jar; the
+        others stay. Cookies that have expired are skipped.
+
+        Args:
+            missing_ok: do nothing when the file does not exist, instead of
+                raising :class:`FileNotFoundError`. Useful on a first run.
+
+        Raises:
+            ValueError: the file is neither format.
+        """
+        try:
+            with open(path, encoding="utf-8") as file:
+                text = file.read()
+        except FileNotFoundError:
+            if missing_ok:
+                return
+            raise
+        now = time.time()
+        for cookie in _read_cookie_file(text, os.fspath(path)):
+            if cookie.expires is not None and cookie.expires <= now:
+                continue
+            self._jar[(cookie.domain, cookie.path, cookie.name)] = cookie
 
     def _live(self) -> list[_Cookie]:
         now = time.time()
@@ -1073,6 +1250,20 @@ def coerce_timeout(timeout: TimeoutTypes) -> Timeout | None:
 # -- Request ------------------------------------------------------------------
 
 
+#: Headers whose values `Request.to_curl()` leaves out unless asked not to.
+_CURL_REDACTED: Final = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-amz-security-token",
+    }
+)
+
+
 class Request:
     """An HTTP request.
 
@@ -1193,6 +1384,60 @@ class Request:
         if self._extensions is None:
             self._extensions = {}
         return self._extensions
+
+    def to_curl(self, *, redact: bool = True) -> str:
+        """This request as a ``curl`` command, to paste into a shell or a bug report.
+
+        ::
+
+            print(response.request.to_curl())
+            # curl -X POST 'https://api.example.com/items' -H 'content-type: application/json' \\
+            #   -H 'authorization: REDACTED' --data-raw '{"name":"x"}'
+
+        Args:
+            redact: replace the values of ``Authorization``, ``Cookie`` and
+                the usual API-key headers with ``REDACTED``, so that the
+                command can be shared. Pass ``False`` for a command that runs
+                as it is, and treat that one as a secret.
+
+        A request taken from a response (``response.request``) carries the
+        headers that were sent, cookies included. A body that is not text is
+        not written out, and neither is one that is streamed: the command
+        then says so in a comment and does not send a body.
+        """
+        parts = ["curl"]
+        method = self.method
+        body = self.content
+        if method == "HEAD":
+            parts.append("--head")
+        elif method != "GET" or body or self.stream is not None:
+            parts += ["-X", method]
+        parts.append(shlex.quote(self.url._url))
+        compressed = False
+        for name, value in self.headers._list:
+            if name == "content-length":
+                continue  # curl works it out
+            if name == "accept-encoding":
+                compressed = True  # curl offers what it can decode itself
+                continue
+            if redact and name in _CURL_REDACTED:
+                value = "REDACTED"
+            parts.append("-H " + shlex.quote(f"{name}: {value}" if value else f"{name};"))
+        if compressed:
+            parts.append("--compressed")
+        note = ""
+        if self.stream is not None:
+            note = "  # the body is streamed and is not shown"
+        elif body:
+            try:
+                text = body.decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
+            if text is None or "\x00" in text:
+                note = f"  # the body is {len(body)} bytes of binary data and is not shown"
+            else:
+                parts.append("--data-raw " + shlex.quote(text))
+        return " ".join(parts) + note
 
     def __repr__(self) -> str:
         return f"<Request [{self.method} {self.url}]>"

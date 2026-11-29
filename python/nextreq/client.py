@@ -20,6 +20,7 @@ import re
 import threading
 import time
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -224,6 +225,13 @@ class Auth:
     The same generator drives ``Client`` and ``AsyncClient``, so it must not
     block. Set ``requires_response_body = True`` if the flow reads the body of
     the responses it receives.
+
+    A flow that has to wait for something - a lock, so that many requests
+    made at once fetch one token between them - cannot do that in one
+    generator for both clients. Such a scheme overrides
+    :meth:`sync_auth_flow` (run by ``Client``; it may block) and
+    :meth:`async_auth_flow` (run by ``AsyncClient``; it may ``await``)
+    instead. :class:`OAuth2ClientCredentials` is written that way.
     """
 
     requires_response_body: bool = False
@@ -235,10 +243,47 @@ class Auth:
         replaced = self(request)
         yield replaced if isinstance(replaced, Request) else request
 
+    def sync_auth_flow(self, request: Request) -> Generator[Request, Response, None]:
+        """The flow as ``Client`` runs it. By default that is :meth:`auth_flow`."""
+        return self.auth_flow(request)
+
+    async def async_auth_flow(self, request: Request) -> AsyncGenerator[Request, Response]:
+        """The flow as ``AsyncClient`` runs it. By default that is :meth:`auth_flow`."""
+        flow = self.auth_flow(request)
+        try:
+            try:
+                current = next(flow)
+            except StopIteration:
+                return
+            while True:
+                response = yield current
+                try:
+                    current = flow.send(response)
+                except StopIteration:
+                    return
+        finally:
+            flow.close()
+
 
 def _has_flow(auth: object) -> bool:
-    """Whether ``auth`` needs to see responses (it overrides ``auth_flow``)."""
-    return isinstance(auth, Auth) and type(auth).auth_flow is not Auth.auth_flow
+    """Whether ``auth`` needs to see responses (it overrides one of the flows)."""
+    if not isinstance(auth, Auth):
+        return False
+    kind = type(auth)
+    return (
+        kind.auth_flow is not Auth.auth_flow
+        or kind.sync_auth_flow is not Auth.sync_auth_flow
+        or kind.async_auth_flow is not Auth.async_auth_flow
+    )
+
+
+def _awaits(auth: Auth) -> bool:
+    """Whether ``auth`` has a flow of its own for ``AsyncClient``.
+
+    Without one, ``AsyncClient`` drives the plain generator itself, which
+    costs less than going through an async generator.
+    """
+    return type(auth).async_auth_flow is not Auth.async_auth_flow
 
 
 def _attach_auth(request: Request, auth: Callable[[Request], Any]) -> Request:
@@ -592,6 +637,7 @@ class _BaseClient:
         circuit_breaker: CircuitBreakerTypes,
         cache: CacheTypes,
         cassette: CassetteTypes,
+        cookie_file: str | os.PathLike[str] | None,
         on_request: Any,
         on_response: Any,
         on_error: Any,
@@ -608,7 +654,14 @@ class _BaseClient:
             for key, value in Headers(headers).multi_items():
                 self._headers[key] = value
         self._params = params
-        self._cookies = Cookies(cookies)
+        self._cookie_file = None if cookie_file is None else os.fspath(cookie_file)
+        if self._cookie_file is None:
+            self._cookies = Cookies(cookies)
+        else:
+            # What an earlier run saved, then what this one was given.
+            self._cookies = Cookies()
+            self._cookies.load(self._cookie_file, missing_ok=True)
+            self._cookies._jar.update(Cookies(cookies)._jar)
         self._auth = _coerce_auth(auth)
         self._timeout: Timeout | None = (
             Timeout() if isinstance(timeout, _Unset) else coerce_timeout(timeout)
@@ -1197,6 +1250,9 @@ class Client(_BaseClient):
         cassette: a file path or a :class:`Cassette`, for tests: exchanges
             are recorded to the file on the first run and replayed from it
             afterwards, without a network.
+        cookie_file: a file to keep the cookies in between runs. It is read
+            when the client is created, if it exists, and written when the
+            client is closed. See :meth:`Cookies.save` for the formats.
         on_request / on_response / on_error: hooks (a callable or a list).
         transport: a custom :class:`Transport` (e.g. ``MockTransport``).
         app: a WSGI application to call in-process instead of the network.
@@ -1230,6 +1286,7 @@ class Client(_BaseClient):
         circuit_breaker: CircuitBreakerTypes = None,
         cache: CacheTypes = None,
         cassette: CassetteTypes = None,
+        cookie_file: str | os.PathLike[str] | None = None,
         on_request: RequestHook | Iterable[RequestHook] | None = None,
         on_response: ResponseHook | Iterable[ResponseHook] | None = None,
         on_error: ErrorHook | Iterable[ErrorHook] | None = None,
@@ -1259,6 +1316,7 @@ class Client(_BaseClient):
             circuit_breaker=circuit_breaker,
             cache=cache,
             cassette=cassette,
+            cookie_file=cookie_file,
             on_request=on_request,
             on_response=on_response,
             on_error=on_error,
@@ -1481,7 +1539,7 @@ class Client(_BaseClient):
         auth = request._auth
         if auth is None:
             return self._exchange(request, stream)
-        flow = auth.auth_flow(request)
+        flow = auth.sync_auth_flow(request)
         try:
             current = next(flow)
             while True:
@@ -1955,7 +2013,7 @@ class Client(_BaseClient):
         self, request: Request, attempt: Callable[[Request], WebSocketConnection | Response]
     ) -> WebSocketConnection | Response:
         """Open a WebSocket, letting the request's auth flow answer refusals."""
-        flow = request._auth.auth_flow(request)
+        flow = request._auth.sync_auth_flow(request)
         try:
             current = next(flow)
             while True:
@@ -1992,6 +2050,8 @@ class Client(_BaseClient):
             self._cache.close()
         if self._cassette is not None:
             self._cassette.save()
+        if self._cookie_file is not None:
+            self._cookies.save(self._cookie_file)
 
     def __enter__(self) -> Self:
         return self
@@ -2056,6 +2116,7 @@ class AsyncClient(_BaseClient):
         circuit_breaker: CircuitBreakerTypes = None,
         cache: CacheTypes = None,
         cassette: CassetteTypes = None,
+        cookie_file: str | os.PathLike[str] | None = None,
         on_request: RequestHook | Iterable[RequestHook] | None = None,
         on_response: ResponseHook | Iterable[ResponseHook] | None = None,
         on_error: ErrorHook | Iterable[ErrorHook] | None = None,
@@ -2085,6 +2146,7 @@ class AsyncClient(_BaseClient):
             circuit_breaker=circuit_breaker,
             cache=cache,
             cassette=cassette,
+            cookie_file=cookie_file,
             on_request=on_request,
             on_response=on_response,
             on_error=on_error,
@@ -2396,6 +2458,8 @@ class AsyncClient(_BaseClient):
         auth = request._auth
         if auth is None:
             return await self._exchange(request, stream)
+        if _awaits(auth):
+            return await self._exchange_awaiting(request, auth, stream)
         flow = auth.auth_flow(request)
         try:
             current = next(flow)
@@ -2414,6 +2478,27 @@ class AsyncClient(_BaseClient):
                 await response.aclose()  # an intermediate answer (e.g. the 401 challenge)
         finally:
             flow.close()
+
+    async def _exchange_awaiting(self, request: Request, auth: Auth, stream: bool) -> Response:
+        """The same, for an auth scheme whose flow can wait (``async_auth_flow``)."""
+        flow = auth.async_auth_flow(request)
+        try:
+            current = await flow.__anext__()
+            while True:
+                if not current._prepared:
+                    current = self._prepare(current)
+                    current._auth = None
+                current._deadline = request._deadline
+                response = await self._exchange(current, stream)
+                if stream and auth.requires_response_body:
+                    await response.aread()
+                try:
+                    current = await flow.asend(response)
+                except StopAsyncIteration:
+                    return response
+                await response.aclose()
+        finally:
+            await flow.aclose()
 
     async def _send_following(self, request: Request, stream: bool, follow: bool) -> Response:
         response = await self._exchange_authed(request, stream)
@@ -2922,7 +3007,31 @@ class AsyncClient(_BaseClient):
         attempt: Callable[[Request], Awaitable[WebSocketConnection | Response]],
     ) -> WebSocketConnection | Response:
         """Open a WebSocket, letting the request's auth flow answer refusals."""
-        flow = request._auth.auth_flow(request)
+        auth: Auth = request._auth
+        if _awaits(auth):
+            waiting = auth.async_auth_flow(request)
+            try:
+                current = await waiting.__anext__()
+                while True:
+                    handshake = current.url.scheme in ("ws", "wss")
+                    if handshake:
+                        answer = await attempt(current)
+                        if not isinstance(answer, Response):
+                            return answer
+                    else:  # a request of the flow's own, such as fetching a token
+                        if not current._prepared:
+                            current = self._prepare(current)
+                            current._auth = None
+                        answer = await self._exchange(current, False)
+                    try:
+                        current = await waiting.asend(answer)
+                    except StopAsyncIteration:
+                        if handshake:
+                            return answer  # the flow has no answer to this refusal
+                        raise _flow_ended_early() from None
+            finally:
+                await waiting.aclose()
+        flow = auth.auth_flow(request)
         try:
             current = next(flow)
             while True:
@@ -2966,6 +3075,8 @@ class AsyncClient(_BaseClient):
             self._cache.close()
         if self._cassette is not None:
             self._cassette.save()
+        if self._cookie_file is not None:
+            self._cookies.save(self._cookie_file)
 
     async def __aenter__(self) -> Self:
         return self

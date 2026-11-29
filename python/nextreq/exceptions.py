@@ -56,6 +56,7 @@ __all__ = [
     "LocalProtocolError",
     "NetworkError",
     "NextReqError",
+    "OAuth2Error",
     "PoolTimeout",
     "ProtocolError",
     "ProxyError",
@@ -244,6 +245,33 @@ class HTTPStatusError(NextReqError):
     @property
     def status_code(self) -> int:
         return self.response.status_code
+
+
+class OAuth2Error(NextReqError):
+    """The token endpoint did not hand out a token.
+
+    Raised by :class:`~nextreq.OAuth2ClientCredentials` in place of the
+    response to the request that needed the token.
+
+    Attributes:
+        response: the answer of the token endpoint.
+        error: its ``error`` code, such as ``"invalid_client"``, if it sent one.
+        description: its ``error_description``, if it sent one.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        request: Request | None = None,
+        response: Response | None = None,
+        error: str | None = None,
+        description: str | None = None,
+    ) -> None:
+        super().__init__(message, request=request)
+        self.response = response
+        self.error = error
+        self.description = description
 
 
 class DecodeError(NextReqError, ValueError):

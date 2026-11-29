@@ -51,13 +51,59 @@ def _label(origin: _Origin) -> str:
     return f"{scheme}://{host}:{port}"
 
 
-class _Circuit:
-    """The failures of one origin. A closed circuit without failures has none."""
+_SLICES: Final = 10
+"""A window is kept as this many slices, so that it costs the same however many
+requests fall into it."""
+_MAX_IDLE: Final = 1024
+"""With a failure rate, circuits of hosts that are doing well are kept too (they
+hold the recent history). Beyond this many, the ones not used lately are dropped."""
 
-    __slots__ = ("announced", "failures", "opened_at", "trial")
+
+class _Window:
+    """How the requests of one origin ended lately: counts per slice of time."""
+
+    __slots__ = ("failed", "slice", "total")
+
+    def __init__(self) -> None:
+        self.slice = [-1] * _SLICES  # which slice of time each slot holds
+        self.total = [0] * _SLICES
+        self.failed = [0] * _SLICES
+
+    def add(self, index: int, failed: bool) -> None:
+        slot = index % _SLICES
+        if self.slice[slot] != index:  # the slot holds a slice that has passed
+            self.slice[slot] = index
+            self.total[slot] = self.failed[slot] = 0
+        self.total[slot] += 1
+        if failed:
+            self.failed[slot] += 1
+
+    def counts(self, index: int) -> tuple[int, int]:
+        """``(failed, total)`` over the slices that are still inside the window."""
+        oldest = index - _SLICES
+        failed = total = 0
+        for slot in range(_SLICES):
+            if self.slice[slot] > oldest:
+                failed += self.failed[slot]
+                total += self.total[slot]
+        return failed, total
+
+    def latest(self) -> int:
+        return max(self.slice)
+
+
+class _Circuit:
+    """The failures of one origin. A closed circuit without failures has none,
+    unless a failure rate is watched: then it also holds the recent history."""
+
+    __slots__ = ("announced", "cause", "failures", "opened_at", "trial", "window")
 
     def __init__(self) -> None:
         self.failures = 0
+        #: The recent outcomes, when a failure rate is watched.
+        self.window: _Window | None = None
+        #: ``(failed, total)`` when the failure rate opened the circuit.
+        self.cause: tuple[int, int] | None = None
         #: When the circuit opened; ``None`` while it is closed.
         self.opened_at: float | None = None
         #: When the request that tries the host again was let through.
@@ -76,7 +122,8 @@ class CircuitBreaker:
 
     Every host (scheme, name and port) has a circuit of its own:
 
-    * **closed** - requests are sent. ``failures`` failures in a row open it.
+    * **closed** - requests are sent. ``failures`` failures in a row open it,
+      and so does a failure rate of ``failure_rate`` if one is given.
     * **open** - requests raise :class:`CircuitOpen` at once, without using
       the network, for ``reset_after`` seconds.
     * **half-open** - one request is let through to try the host. If it
@@ -96,6 +143,14 @@ class CircuitBreaker:
             count only requests that got no response.
         on_change: called with ``(origin, state)`` when a circuit changes,
             e.g. ``("https://api.example.com", "open")``.
+        failure_rate: also open a circuit when this share of the requests
+            of the last ``window`` seconds failed, e.g. ``0.5`` for half.
+            This catches a host that fails often but not every time, which
+            never reaches ``failures`` in a row. Default: not watched.
+        window: the seconds that ``failure_rate`` looks back. Default 60.
+        min_requests: the rate is judged only once this many requests ended
+            within the window, so that one failure out of two does not open
+            a circuit. Default 20.
     """
 
     __slots__ = (
@@ -103,9 +158,13 @@ class CircuitBreaker:
         "_clock",
         "_lock",
         "_on_change",
+        "_span",
+        "failure_rate",
         "failures",
+        "min_requests",
         "reset_after",
         "statuses",
+        "window",
     )
 
     def __init__(
@@ -115,6 +174,9 @@ class CircuitBreaker:
         reset_after: float = 30.0,
         statuses: Iterable[int] = DEFAULT_STATUSES,
         on_change: ChangeCallback | None = None,
+        failure_rate: float | None = None,
+        window: float = 60.0,
+        min_requests: int = 20,
     ) -> None:
         if isinstance(failures, bool) or not isinstance(failures, int) or failures < 1:
             raise ValueError("failures must be an integer >= 1")
@@ -122,9 +184,21 @@ class CircuitBreaker:
             raise ValueError("reset_after must be a positive number of seconds")
         if isinstance(statuses, (str, bytes, int)):
             raise TypeError("statuses must be an iterable of status codes")
+        if failure_rate is not None and (
+            isinstance(failure_rate, bool) or not 0 < failure_rate <= 1
+        ):
+            raise ValueError("failure_rate must be a share above 0 and at most 1, such as 0.5")
+        if isinstance(window, bool) or not (math.isfinite(window) and window > 0):
+            raise ValueError("window must be a positive number of seconds")
+        if isinstance(min_requests, bool) or not isinstance(min_requests, int) or min_requests < 1:
+            raise ValueError("min_requests must be an integer >= 1")
         self.failures: Final = failures
         self.reset_after: Final = float(reset_after)
         self.statuses: Final = frozenset(int(status) for status in statuses)
+        self.failure_rate: Final = None if failure_rate is None else float(failure_rate)
+        self.window: Final = float(window)
+        self.min_requests: Final = min_requests
+        self._span = self.window / _SLICES
         self._on_change = on_change
         self._clock: Callable[[], float] = time.monotonic
         self._lock = threading.Lock()
@@ -158,7 +232,8 @@ class CircuitBreaker:
             self._announce(origin, "closed")
 
     def __repr__(self) -> str:
-        return f"CircuitBreaker(failures={self.failures}, reset_after={self.reset_after:g})"
+        rate = "" if self.failure_rate is None else f", failure_rate={self.failure_rate:g}"
+        return f"CircuitBreaker(failures={self.failures}, reset_after={self.reset_after:g}{rate})"
 
     # -- used by the clients ----------------------------------------------
 
@@ -199,6 +274,7 @@ class CircuitBreaker:
                     half_open = circuit.announced != "half-open"
                     circuit.announced = "half-open"
             failures = circuit.failures
+            cause = circuit.cause
         if wait <= 0 and not trying:
             if half_open:
                 self._announce(origin, "half-open")
@@ -211,8 +287,13 @@ class CircuitBreaker:
                 origin=label,
                 retry_after=0.0,
             )
+        reason = (
+            f"{failures} failures in a row"
+            if cause is None
+            else f"{cause[0]} of {cause[1]} requests failed in the last {self.window:g}s"
+        )
         raise CircuitOpen(
-            f"the circuit for {label} is open after {failures} failures in a row; "
+            f"the circuit for {label} is open after {reason}; "
             f"the host is tried again in {wait:.1f}s",
             request=request,
             origin=label,
@@ -221,7 +302,8 @@ class CircuitBreaker:
 
     def _settle(self, request: Request, trial: bool, failed: bool | None) -> None:
         """Take in how a request ended; ``None`` when that says nothing about the host."""
-        if not failed and not trial and not self._circuits:
+        rated = self.failure_rate is not None
+        if not failed and not trial and not self._circuits and not rated:
             return  # a success, and nothing is failing: nothing to update
         origin = request.url.origin
         change: CircuitState | None = None
@@ -233,9 +315,14 @@ class CircuitBreaker:
                     circuit.trial = None  # the next request may try instead
             elif not failed:
                 if circuit is None:
-                    pass
+                    if rated:
+                        self._note(self._track(origin), False)
                 elif circuit.opened_at is None:
-                    del self._circuits[origin]  # the count starts again
+                    if rated:
+                        circuit.failures = 0  # the count starts again; the history stays
+                        self._note(circuit, False)
+                    else:
+                        del self._circuits[origin]  # the count starts again
                 elif on_trial:
                     del self._circuits[origin]
                     change = "closed"
@@ -243,18 +330,59 @@ class CircuitBreaker:
                 # circuit opened: the trial decides, not a late success.
             else:
                 if circuit is None:
-                    circuit = self._circuits[origin] = _Circuit()
+                    circuit = self._track(origin)
                 if on_trial:
                     circuit.opened_at = self._clock()
                     circuit.trial = None
                     circuit.announced = change = "open"
                 elif circuit.opened_at is None:
                     circuit.failures += 1
+                    if rated:
+                        circuit.cause = self._note(circuit, True)
                     if circuit.failures >= self.failures:
+                        circuit.cause = None  # the run of failures is the reason
+                    if circuit.failures >= self.failures or circuit.cause is not None:
                         circuit.opened_at = self._clock()
                         circuit.announced = change = "open"
         if change is not None:
             self._announce(origin, change)
+
+    def _track(self, origin: _Origin) -> _Circuit:
+        """A new circuit for ``origin``. Called with the lock held."""
+        circuits = self._circuits
+        if len(circuits) >= _MAX_IDLE and self.failure_rate is not None:
+            # Hosts that are doing well and were not used for a whole window
+            # have no history left that could matter.
+            oldest = int(self._clock() / self._span) - _SLICES
+            for key in [
+                key
+                for key, known in circuits.items()
+                if known.opened_at is None
+                and known.failures == 0
+                and (known.window is None or known.window.latest() <= oldest)
+            ]:
+                del circuits[key]
+        circuit = circuits[origin] = _Circuit()
+        return circuit
+
+    def _note(self, circuit: _Circuit, failed: bool) -> tuple[int, int] | None:
+        """Add an outcome to the recent history of a closed circuit.
+
+        Returns ``(failed, total)`` when that brings the failure rate to the
+        point where the circuit opens. Called with the lock held.
+        """
+        window = circuit.window
+        if window is None:
+            window = circuit.window = _Window()
+        index = int(self._clock() / self._span)
+        window.add(index, failed)
+        if not failed:
+            return None
+        bad, total = window.counts(index)
+        assert self.failure_rate is not None
+        if total >= self.min_requests and bad >= self.failure_rate * total:
+            return bad, total
+        return None
 
     def _announce(self, origin: _Origin, state: CircuitState) -> None:
         if self._on_change is not None:

@@ -20,6 +20,28 @@ env:
   ABI3_PYTHON: "3.10"
 
 jobs:
+  # A tag that does not name the version in Cargo.toml would build the old
+  # version again, and the publish step would skip every file as "existing":
+  # a green run that published nothing. This job turns that into a failure.
+  version:
+    name: Tag matches the version
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Compare the tag with Cargo.toml and CHANGELOG.md
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but Cargo.toml says $version. Nothing is published."
+            exit 1
+          fi
+          if ! grep -q "^## $version - " CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## $version - <date>' heading. Nothing is published."
+            exit 1
+          fi
+
   linux:
     name: manylinux ${{ matrix.target }}
     runs-on: ubuntu-latest
@@ -176,7 +198,7 @@ jobs:
   publish:
     name: Publish to PyPI
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, musllinux, macos, windows, free-threaded, sdist, smoke-test]
+    needs: [version, linux, musllinux, macos, windows, free-threaded, sdist, smoke-test]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

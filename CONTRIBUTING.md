@@ -62,6 +62,7 @@ python/nextreq/       the public Python API
   models.py           Request, Response, Headers, URL, Cookies
   limits.py           RateLimit (client-side rate limiting)
   breaker.py          CircuitBreaker (stop sending to a host that keeps failing)
+  oauth.py            OAuth2ClientCredentials (fetch an access token and keep it current)
   cache.py            Cache: the HTTP cache (RFC 9111), in memory or in SQLite
   downloads.py        bookkeeping for download(): .part files, Range / If-Range
   parsing.py          typed JSON parsing (Pydantic, dataclasses, msgspec)

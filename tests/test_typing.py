@@ -289,6 +289,36 @@ def _static_only(engine: HttpClient, stream: ResponseStream, ws: WebSocket) -> N
     assert_type(breaker.state("https://example.com"), Literal["closed", "open", "half-open"])
     assert_type(Client(circuit_breaker=breaker).circuit_breaker, nextreq.CircuitBreaker | None)
     assert_type(AsyncClient(circuit_breaker=True).circuit_breaker, nextreq.CircuitBreaker | None)
+    watched = nextreq.CircuitBreaker(failure_rate=0.5, window=30.0, min_requests=10)
+    assert_type(
+        (watched.failure_rate, watched.window, watched.min_requests),
+        tuple[float | None, float, int],
+    )
+
+    # OAuth 2.0.
+    oauth = nextreq.OAuth2ClientCredentials(
+        "https://login.example.com/token",
+        "id",
+        "secret",
+        scope=["a", "b"],
+        extra={"audience": "https://api.example.com"},
+        client_auth="body",
+        leeway=10.0,
+    )
+    assert_type((oauth.token, oauth.fetches, oauth.client_id), tuple[str | None, int, str])
+    assert_type(oauth.token_url, URL)
+    assert_type(Client(auth=oauth).get("https://example.com"), Response)
+    refusal = nextreq.OAuth2Error("no token", error="invalid_client")
+    assert_type((refusal.error, refusal.description), tuple[str | None, str | None])
+    assert_type(refusal.response, Response | None)
+
+    # Cookie files and curl commands.
+    jar = nextreq.Cookies()
+    jar.save("cookies.json", format="netscape")
+    jar.load(pathlib.Path("cookies.txt"), missing_ok=True)
+    assert_type(Client(cookie_file="cookies.json").cookies, nextreq.Cookies)
+    assert_type(AsyncClient(cookie_file=pathlib.Path("cookies.txt")).cookies, nextreq.Cookies)
+    assert_type(nextreq.Request("GET", "https://example.com").to_curl(redact=False), str)
     refused = nextreq.CircuitOpen("refused", origin="https://example.com", retry_after=1.5)
     assert_type((refused.origin, refused.retry_after), tuple[str, float])
 
@@ -298,6 +328,10 @@ def _static_only(engine: HttpClient, stream: ResponseStream, ws: WebSocket) -> N
     Client(cassette=5)  # type: ignore[arg-type]
     Client(circuit_breaker="strict")  # type: ignore[arg-type]
     nextreq.CircuitBreaker(failures="five")  # type: ignore[arg-type]
+    nextreq.CircuitBreaker(failure_rate="half")  # type: ignore[arg-type]
+    nextreq.OAuth2ClientCredentials("https://x", "id", "s", client_auth="header")  # type: ignore[arg-type]
+    jar.save("cookies.yaml", format="yaml")  # type: ignore[arg-type]
+    Client(cookie_file=5)  # type: ignore[arg-type]
     Timeout(total="soon")  # type: ignore[arg-type]
     nextreq.Cassette("tape.json", mode="rewind")  # type: ignore[arg-type]
     nextreq.Cache(max_size="1GB")  # type: ignore[arg-type]

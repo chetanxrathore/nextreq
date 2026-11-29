@@ -1,6 +1,62 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 - 2026-11-29
+
+This is the first release on PyPI that contains the changes listed under 0.8.0.
+
+### Added
+
+- **Cookies in a file between runs.** `Client(cookie_file="session.json")`, on either
+  client, reads the cookies when the client is created and writes them when it is
+  closed, so a program stays logged in from one run to the next.
+  - `Cookies.save(path)` and `Cookies.load(path)` do the same by hand.
+    `load(path, missing_ok=True)` accepts a file that is not there yet.
+  - Two formats: JSON, which keeps everything, and the `cookies.txt` format of curl
+    and browser export extensions (`format="netscape"`, or a path ending in `.txt`).
+    `load()` recognises the format from the content.
+  - The file is created readable by its owner only, replaces an older file in one
+    step, and holds no expired cookies.
+- **A failure rate for the circuit breaker.**
+  `CircuitBreaker(failure_rate=0.5, window=60, min_requests=20)` also opens a circuit
+  when that share of a host's requests failed within the window, once enough requests
+  have ended in it. This catches a host that fails often but never several times in
+  a row. Off unless `failure_rate` is given; `failures` in a row still applies.
+- **OAuth 2.0 client credentials.**
+  `auth=OAuth2ClientCredentials(token_url, client_id, client_secret, scope=...)`, on
+  either client, fetches an access token from the authorization server and sends it
+  as a Bearer token.
+  - The token is fetched when the first request needs it and again shortly before it
+    expires (`leeway`, 30 seconds by default). A `401` from the API fetches a new
+    token and sends the request once more.
+  - Requests that need a token at the same moment fetch one between them, in threads
+    and in tasks. The wait counts against `Timeout(total=...)`.
+  - `client_auth="body"` sends the credentials as form fields; `extra=` adds form
+    fields such as `audience`. `auth.token`, `auth.fetches` and `auth.invalidate()`.
+  - The token request gets none of the client's default headers or parameters. It
+    does go through the client's retries, rate limit, circuit breaker and hooks, and
+    it works for WebSocket handshakes.
+  - A token endpoint that refuses raises `OAuth2Error`, with `.error`,
+    `.description` and `.response`.
+- **Auth flows that can wait.** `Auth.sync_auth_flow()` and `Auth.async_auth_flow()`
+  are what `Client` and `AsyncClient` run. By default both run `auth_flow()`, so
+  existing schemes are unchanged. A scheme that needs to block or `await` inside its
+  flow, for a lock or a call of its own, overrides the two.
+- **`Request.to_curl()`**: the request as a `curl` command, for a shell or a bug
+  report. Credentials, cookies and API-key headers are written as `REDACTED` unless
+  `redact=False` is passed.
+- `CircuitBreaker.failure_rate`, `.window` and `.min_requests`.
+
+### Fixed
+
+- The Wheels workflow now fails when the tag does not match the version in
+  `Cargo.toml`, or when `CHANGELOG.md` has no heading for that version. Before, such a
+  tag built the previous version again, skipped every upload as already existing, and
+  reported success.
+
+## 0.8.0 - 2026-11-29
+
+Tagged, but not published: the tag was made while `Cargo.toml` still said 0.7.0, so
+no 0.8.0 was uploaded to PyPI. These changes are part of 0.9.0.
 
 ### Added
 

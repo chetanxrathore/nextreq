@@ -699,3 +699,210 @@ def test_threads_share_a_breaker_safely(clock: Clock) -> None:
             thread.join()
     assert calls[0] == 1600
     assert breaker.state(API) == "closed"
+
+
+# -- failure rate ---------------------------------------------------------------
+
+
+def rated(clock: Clock, **options: Any) -> CircuitBreaker:
+    """A breaker that opens at half the requests of a minute, once ten have ended."""
+    settings: dict[str, Any] = {"failure_rate": 0.5, "window": 60, "min_requests": 10}
+    settings.update(options)
+    return breaker_with(clock, failures=100, **settings)
+
+
+def send(client: nextreq.Client, host: Host, pattern: str) -> None:
+    """One request per letter: ``f`` is answered 503, anything else 200."""
+    for letter in pattern:
+        host.status = 503 if letter == "f" else 200
+        client.get("/")
+
+
+def test_failure_rate_defaults_and_repr() -> None:
+    plain = CircuitBreaker()
+    assert (plain.failure_rate, plain.window, plain.min_requests) == (None, 60.0, 20)
+    watched = CircuitBreaker(failure_rate=0.25, window=30, min_requests=4)
+    assert (watched.failure_rate, watched.window, watched.min_requests) == (0.25, 30.0, 4)
+    assert repr(watched) == "CircuitBreaker(failures=5, reset_after=30, failure_rate=0.25)"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"failure_rate": 0},
+        {"failure_rate": 1.5},
+        {"failure_rate": -0.1},
+        {"failure_rate": True},
+        {"failure_rate": float("nan")},
+        {"window": 0},
+        {"window": float("inf")},
+        {"min_requests": 0},
+        {"min_requests": 2.5},
+    ],
+)
+def test_failure_rate_rejects_bad_numbers(options: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        CircuitBreaker(**options)
+
+
+def test_a_host_that_fails_every_other_time_opens_its_circuit(host: Host, clock: Clock) -> None:
+    changes: list[tuple[str, str]] = []
+    breaker = rated(clock, on_change=lambda origin, state: changes.append((origin, state)))
+    with client_for(host, breaker) as client:
+        # Never two failures in a row, so the count alone would not notice.
+        send(client, host, "sfsfsfsfs")
+        assert breaker.state(API) == "closed"  # nine requests: too few to judge
+        send(client, host, "f")  # the tenth: five of ten failed
+        assert breaker.state(API) == "open"
+        with pytest.raises(CircuitOpen) as info:
+            client.get("/")
+        assert "5 of 10 requests failed in the last 60s" in str(info.value)
+        assert info.value.retry_after == pytest.approx(30)
+    assert host.calls == 10
+    assert changes == [(API, "open")]
+
+
+def test_below_the_rate_the_circuit_stays_closed(host: Host, clock: Clock) -> None:
+    breaker = rated(clock)
+    with client_for(host, breaker) as client:
+        send(client, host, "sssfsssfsssfsssfsssf")  # a quarter fails
+        assert breaker.state(API) == "closed"
+    assert host.calls == 20
+
+
+def test_the_rate_is_not_judged_on_a_few_requests(host: Host, clock: Clock) -> None:
+    breaker = rated(clock)
+    with client_for(host, breaker) as client:
+        send(client, host, "fffffffff")  # nine failures, nothing else
+        assert breaker.state(API) == "closed"
+        send(client, host, "f")
+        assert breaker.state(API) == "open"
+
+
+def test_a_success_does_not_open_a_circuit(host: Host, clock: Clock) -> None:
+    breaker = rated(clock)
+    with client_for(host, breaker) as client:
+        send(client, host, "fffffssss")  # 5 of 9
+        send(client, host, "s")  # the tenth ends well: the rate is judged on a failure
+        assert breaker.state(API) == "closed"
+        send(client, host, "f")  # 6 of 11
+        assert breaker.state(API) == "open"
+
+
+def test_old_requests_leave_the_window(host: Host, clock: Clock) -> None:
+    breaker = rated(clock)
+    with client_for(host, breaker) as client:
+        send(client, host, "fffffffff")  # nine failures ...
+        clock.advance(61)  # ... that are older than the window by now
+        send(client, host, "sssssssssf")
+        assert breaker.state(API) == "closed"  # 1 of 10, not 10 of 19
+        clock.advance(30)  # half a window later the ten are still counted
+        send(client, host, "ffffffff")  # 9 of 18
+        assert breaker.state(API) == "open"
+
+
+def test_the_count_in_a_row_still_applies(host: Host, clock: Clock) -> None:
+    breaker = breaker_with(clock, failures=3, failure_rate=0.9, min_requests=50)
+    with client_for(host, breaker) as client:
+        send(client, host, "sssfff")
+        with pytest.raises(CircuitOpen, match="3 failures in a row"):
+            client.get("/")
+
+
+def test_a_circuit_opened_by_the_rate_closes_like_any_other(host: Host, clock: Clock) -> None:
+    breaker = rated(clock)
+    with client_for(host, breaker) as client:
+        send(client, host, "ffffffffff")
+        assert breaker.state(API) == "open"
+        clock.advance(30)
+        assert breaker.state(API) == "half-open"
+        send(client, host, "s")  # the trial
+        assert breaker.state(API) == "closed"
+        # The failures from before are forgotten: it takes ten new requests.
+        send(client, host, "fffffffff")
+        assert breaker.state(API) == "closed"
+        send(client, host, "f")
+        assert breaker.state(API) == "open"
+        # A trial that fails opens it again for another `reset_after`.
+        clock.advance(30)
+        send(client, host, "f")
+        with pytest.raises(CircuitOpen):
+            client.get("/")
+
+
+def test_each_host_has_its_own_rate(clock: Clock) -> None:
+    def handler(request: Request) -> Response:
+        return Response(503 if request.url.host == "bad.example.com" else 200)
+
+    breaker = rated(clock)
+    with nextreq.Client(transport=MockTransport(handler), circuit_breaker=breaker) as client:
+        for _ in range(10):
+            client.get("https://bad.example.com/")
+            client.get("https://good.example.com/")
+    assert breaker.state("https://bad.example.com") == "open"
+    assert breaker.state("https://good.example.com") == "closed"
+
+
+def test_hosts_that_are_doing_well_are_not_kept_for_ever(clock: Clock) -> None:
+    breaker = rated(clock)
+    with nextreq.Client(
+        transport=MockTransport(lambda request: Response(200)), circuit_breaker=breaker
+    ) as client:
+        for number in range(1500):
+            client.get(f"https://host-{number}.example.com/")
+            if number % 100 == 0:
+                clock.advance(61)
+        assert len(breaker._circuits) <= 1024 + 100
+
+
+def test_without_a_rate_nothing_is_kept_for_hosts_that_work(host: Host, clock: Clock) -> None:
+    breaker = breaker_with(clock)
+    with client_for(host, breaker) as client:
+        send(client, host, "ssfss")
+    assert breaker._circuits == {}
+
+
+def test_failure_rate_is_shared_between_threads(host: Host) -> None:
+    breaker = CircuitBreaker(failures=10_000, failure_rate=0.5, window=60, min_requests=50)
+    host.status = 503
+    refused = []
+    with client_for(host, breaker) as client:
+
+        def work() -> None:
+            for _ in range(50):
+                try:
+                    client.get("/")
+                except CircuitOpen:
+                    refused.append(1)
+
+        threads = [threading.Thread(target=work) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    assert breaker.state(API) == "open"
+    # It opened at the fiftieth failure; a few requests were already past the gate.
+    assert 50 <= host.calls <= 58
+    assert len(refused) == 400 - host.calls
+
+
+async def test_async_failure_rate(clock: Clock) -> None:
+    calls = 0
+
+    async def handler(request: Request) -> Response:
+        nonlocal calls
+        calls += 1
+        return Response(503 if calls % 2 else 200)
+
+    breaker = rated(clock)
+    async with nextreq.AsyncClient(
+        base_url=API, transport=MockTransport(handler), circuit_breaker=breaker
+    ) as client:
+        for _ in range(10):
+            await client.get("/")
+        assert breaker.state(API) == "closed"  # 5 of 10, and the tenth ended well
+        await client.get("/")  # a failure: 6 of 11
+        assert breaker.state(API) == "open"
+        with pytest.raises(CircuitOpen, match="6 of 11 requests failed"):
+            await client.get("/")
+    assert calls == 11

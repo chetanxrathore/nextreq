@@ -94,6 +94,8 @@ class LiveServer:
         self.document_requests: list[dict[str, str]] = []
         #: Seconds the document takes to answer (a server that has become slow).
         self.document_delay = 0.0
+        self.oauth_tokens = 0
+        self.oauth_requests: list[dict[str, str | None]] = []
         #: Path of the Unix domain socket the server also listens on.
         self.uds: str | None = None
         self._uds_dir: str | None = None
@@ -155,6 +157,8 @@ class LiveServer:
         self.document_version = 1
         self.document_requests.clear()
         self.document_delay = 0.0
+        self.oauth_tokens = 0
+        self.oauth_requests = []
 
     # -- application ------------------------------------------------------
 
@@ -190,6 +194,8 @@ class LiveServer:
         r.add_post("/upload", self.upload)
         r.add_route("*", "/digest", self.digest)
         r.add_get("/basic-auth/{user}/{password}", self.basic_auth)
+        r.add_post("/oauth/token", self.oauth_token)
+        r.add_get("/oauth/orders", self.oauth_orders)
         r.add_route("*", "/digest-auth/{user}/{password}", self.digest_auth)
         r.add_get("/users/{user_id}", self.user)
         r.add_get("/users", self.users)
@@ -669,6 +675,43 @@ class LiveServer:
         return web.json_response(
             {"authenticated": False}, status=401, headers={"WWW-Authenticate": 'Basic realm="t"'}
         )
+
+    # -- OAuth 2.0 --------------------------------------------------------
+
+    async def oauth_token(self, request: web.Request) -> web.Response:
+        """A token endpoint for the client ``svc`` with the secret ``s3cret``.
+
+        It hands out ``live-1``, ``live-2``, ... and remembers only the newest.
+        Query: ``expires_in`` for the stated lifetime.
+        """
+        form = await request.post()
+        self.oauth_requests.append(
+            {
+                "authorization": request.headers.get("Authorization"),
+                **{k: str(v) for k, v in form.items()},
+            }
+        )
+        expected = "Basic " + base64.b64encode(b"svc:s3cret").decode()
+        if request.headers.get("Authorization") != expected:
+            return web.json_response(
+                {"error": "invalid_client", "error_description": "unknown client"}, status=401
+            )
+        if form.get("grant_type") != "client_credentials":
+            return web.json_response({"error": "unsupported_grant_type"}, status=400)
+        self.oauth_tokens += 1
+        return web.json_response(
+            {
+                "access_token": f"live-{self.oauth_tokens}",
+                "token_type": "Bearer",
+                "expires_in": int(request.query.get("expires_in", "3600")),
+            }
+        )
+
+    async def oauth_orders(self, request: web.Request) -> web.Response:
+        """An API that takes the newest token of ``/oauth/token`` only."""
+        if request.headers.get("Authorization") != f"Bearer live-{self.oauth_tokens}":
+            return web.json_response({"error": "invalid_token"}, status=401)
+        return web.json_response({"orders": [1, 2, 3]})
 
     @staticmethod
     def _user(user_id: int) -> dict[str, Any]:

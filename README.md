@@ -109,6 +109,21 @@ per-request overrides. The module-level helpers (`nextreq.get`, `post`, `put`, `
 `delete`, `head`, `options`, `request`, `stream`, `download`) share a keep-alive pool
 but never share cookies.
 
+To stay logged in between runs of a program, give the client a file for its cookies.
+It is read when the client is created and written when it is closed:
+
+```python
+with nextreq.Client(base_url="https://example.com", cookie_file="session.json") as client:
+    if "session" not in client.cookies:
+        client.post("/login", data={"user": "ann", "password": password})
+    client.get("/orders")
+```
+
+`client.cookies.save(path)` and `client.cookies.load(path)` do the same by hand. A
+path ending in `.txt` is written in the `cookies.txt` format of curl and of browser
+export extensions, and `load()` reads either format. The file is created readable by
+its owner only.
+
 To talk to a service on a Unix domain socket, such as the Docker daemon, pass its path.
 The host in the URL is then only used for the `Host` header (not on Windows):
 
@@ -166,6 +181,34 @@ remembers it, so only the first request costs a round trip. `auth-int` also sign
 request body and is used only when the server offers nothing else; the body then has
 to be in memory, a seekable file or a re-iterable object.
 
+For a service that calls an API in its own name, `OAuth2ClientCredentials` gets an
+access token from the authorization server and keeps it current:
+
+```python
+auth = nextreq.OAuth2ClientCredentials(
+    "https://login.example.com/oauth/token",
+    client_id="my-service",
+    client_secret=os.environ["CLIENT_SECRET"],
+    scope="orders:read",
+)
+client = nextreq.Client(base_url="https://api.example.com", auth=auth)
+client.get("/orders")      # fetches a token first, then sends it as a Bearer token
+```
+
+- The token is fetched when the first request needs it, and again shortly before it
+  expires. If the API answers `401`, a new token is fetched and the request is sent
+  once more.
+- Requests that need a token at the same moment fetch one between them: with
+  `gather()` over a hundred URLs, or a hundred threads, there is one token request.
+- `client_auth="body"` sends the credentials as form fields instead of an
+  `Authorization: Basic` header, and `extra={"audience": ...}` adds form fields for
+  servers that need them.
+- A token endpoint that refuses raises `OAuth2Error`, with the server's `error` and
+  `error_description`.
+
+This is the client credentials grant (RFC 6749, section 4.4). Grants that involve a
+user signing in are not included.
+
 Schemes that depend on the server's answer subclass `Auth` and write an `auth_flow`
 generator: it yields a request and receives the response to it, as often as it needs
 to. The same flow drives both clients.
@@ -181,6 +224,11 @@ class RefreshingAuth(nextreq.Auth):
             request.headers["authorization"] = f"Bearer {self.token}"
             yield request
 ```
+
+A flow that has to wait for something, such as a lock around a token refresh, cannot
+do that in one generator for both clients. Such a scheme overrides `sync_auth_flow`
+(run by `Client`, and allowed to block) and `async_auth_flow` (run by `AsyncClient`,
+and allowed to `await`) instead. `OAuth2ClientCredentials` is written this way.
 
 Flow-based credentials follow redirects within the same origin and are dropped when
 a redirect leaves it, like the `Authorization` header.
@@ -389,6 +437,16 @@ with status 500, 502, 503 or 504 (`statuses=` changes the list). Any other respo
 a success and starts the count again. Every host (scheme, name and port) has a circuit
 of its own, and every request that is sent counts, retries included.
 
+A host that fails often, but not every time, never reaches five failures in a row.
+`failure_rate` catches it:
+
+```python
+breaker = nextreq.CircuitBreaker(failure_rate=0.5, window=60, min_requests=20)
+```
+
+The circuit then also opens when half of the requests of the last 60 seconds failed,
+once at least 20 requests have ended in that time.
+
 One `CircuitBreaker` can be given to several clients, sync or async, and they then
 share what they learn. `breaker.state(url)` returns `"closed"`, `"open"` or
 `"half-open"`, `breaker.reset()` closes every circuit, and `on_change=` is called with
@@ -596,7 +654,20 @@ def log(response: nextreq.Response) -> None:
 client = nextreq.Client(on_request=sign_request, on_response=log, on_error=report)
 ```
 
-Hooks may be plain functions, or coroutine functions on `AsyncClient`. For tracing:
+Hooks may be plain functions, or coroutine functions on `AsyncClient`.
+
+To reproduce a request outside your program, or to put it in a bug report, print it
+as a `curl` command:
+
+```python
+print(response.request.to_curl())
+# curl -X POST 'https://api.example.com/items' -H 'content-type: application/json' -H 'authorization: REDACTED' --data-raw '{"name":"x"}'
+```
+
+Credentials and cookies are replaced with `REDACTED`; `to_curl(redact=False)` gives
+the command as it was sent.
+
+For tracing:
 
 ```python
 from nextreq.otel import instrument
@@ -619,6 +690,7 @@ NextReqError
 │   ├── CircuitOpen       (a CircuitBreaker refused the request; nothing was sent)
 │   └── WebSocketError    → WebSocketDisconnect
 ├── HTTPStatusError       (response.raise_for_status() / raise_for_status=True)
+├── OAuth2Error           (the token endpoint handed out no token; has .error, .response)
 ├── DecodeError           (typed parsing failed; has .status_code, .url, .errors)
 └── InvalidURL, StreamError, ClientClosed
 ```
@@ -838,6 +910,10 @@ Known gaps, in rough priority order:
   (`RUSTFLAGS="--cfg reqwest_unstable" maturin build --features http3`), because the
   underlying support is still marked unstable upstream. The published wheels do not
   include it, and it is only compile-checked here, not tested against a server.
+- **OAuth 2.0 covers the client credentials grant only.** There is no authorization
+  code flow and no refresh-token grant. A cassette that records through
+  `OAuth2ClientCredentials` writes the token response, access token included, into
+  its file.
 - **No NTLM, Negotiate or Kerberos auth.** Write an `auth_flow` for a scheme that is
   not built in.
 - **`max_connections` counts connections in use**, not idle ones. With one host the
@@ -850,9 +926,8 @@ Known gaps, in rough priority order:
   `app=`): the time is checked before each exchange and between the pieces of a
   streamed body, not during them. WebSocket handshakes are bounded by `connect` and
   `read` only.
-- **The circuit breaker counts failures in a row**, not a failure rate, and its state
-  lives in the process: it is not shared between worker processes and starts closed
-  after a restart.
+- **The circuit breaker's state lives in the process**: it is not shared between
+  worker processes and starts closed after a restart.
 - **The Public Suffix List is compiled in**, so it is as fresh as the release.
 - **Cassettes record HTTP exchanges only**, not WebSockets. While recording, a
   streamed response is read to its end before it is handed out, so an endless stream

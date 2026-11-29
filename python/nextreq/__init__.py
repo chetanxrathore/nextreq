@@ -58,6 +58,7 @@ from .exceptions import (
     LocalProtocolError,
     NetworkError,
     NextReqError,
+    OAuth2Error,
     PoolTimeout,
     ProtocolError,
     ProxyError,
@@ -80,6 +81,7 @@ from .exceptions import (
 )
 from .limits import RateLimit
 from .models import URL, Cookies, Elapsed, Headers, Request, RequestStream, Response, SSEEvent
+from .oauth import OAuth2ClientCredentials
 from .recording import Cassette, CassetteMiss
 from .testing import ASGITransport, MockRouteNotFound, MockTransport, WSGITransport
 
@@ -122,6 +124,8 @@ __all__ = [
     "MockTransport",
     "NetworkError",
     "NextReqError",
+    "OAuth2ClientCredentials",
+    "OAuth2Error",
     "PoolTimeout",
     "ProtocolError",
     "ProxyError",
