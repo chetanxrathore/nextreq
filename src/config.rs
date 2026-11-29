@@ -31,6 +31,9 @@ pub struct Timeouts {
     pub read: Option<Duration>,
     pub write: Option<Duration>,
     pub pool: Option<Duration>,
+    /// The whole call, as the caller configured it. The transport does not
+    /// count it down itself: Python passes what is left with each request.
+    pub total: Option<Duration>,
 }
 
 impl Timeouts {
@@ -39,6 +42,7 @@ impl Timeouts {
         read: None,
         write: None,
         pool: None,
+        total: None,
     };
 }
 
@@ -74,6 +78,7 @@ fn parse_seconds(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Option<f64>> 
 /// * `Timeout(10)` - 10 seconds for every phase
 /// * `Timeout(None)` - no timeouts at all
 /// * `Timeout(10, connect=2)` / `Timeout(read=60)` - override individual phases
+/// * `Timeout(total=20)` - also bound the whole call, retries included
 #[pyclass(frozen, module = "nextreq", name = "Timeout")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Timeout {
@@ -81,6 +86,7 @@ pub struct Timeout {
     read: Option<f64>,
     write: Option<f64>,
     pool: Option<f64>,
+    total: Option<f64>,
 }
 
 impl Timeout {
@@ -90,6 +96,7 @@ impl Timeout {
             read: to_duration(self.read),
             write: to_duration(self.write),
             pool: to_duration(self.pool),
+            total: to_duration(self.total),
         }
     }
 }
@@ -101,6 +108,7 @@ impl Default for Timeout {
             read: Some(DEFAULT_READ_TIMEOUT),
             write: Some(DEFAULT_WRITE_TIMEOUT),
             pool: Some(DEFAULT_POOL_TIMEOUT),
+            total: None,
         }
     }
 }
@@ -145,11 +153,13 @@ impl Timeout {
                 out = *other.get();
             } else {
                 let seconds = parse_seconds(&value, "timeout")?;
+                // A bare number sets the phases; the whole call stays unbounded.
                 out = Timeout {
                     connect: seconds,
                     read: seconds,
                     write: seconds,
                     pool: seconds,
+                    total: None,
                 };
             }
         }
@@ -162,6 +172,7 @@ impl Timeout {
                     "read" => out.read = parse_seconds(&value, "read")?,
                     "write" => out.write = parse_seconds(&value, "write")?,
                     "pool" => out.pool = parse_seconds(&value, "pool")?,
+                    "total" => out.total = parse_seconds(&value, "total")?,
                     other => {
                         return Err(PyTypeError::new_err(format!(
                             "Timeout() got an unexpected keyword argument '{other}'"
@@ -197,14 +208,24 @@ impl Timeout {
         self.pool
     }
 
+    /// Seconds allowed for the whole call: every attempt, redirect and wait.
+    #[getter]
+    fn total(&self) -> Option<f64> {
+        self.total
+    }
+
     /// `(connect, read, write, pool)`.
     fn as_tuple(&self) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
         (self.connect, self.read, self.write, self.pool)
     }
 
     fn __repr__(&self) -> String {
+        let total = match self.total {
+            Some(total) => format!(", total={total:?}"),
+            None => String::new(),
+        };
         format!(
-            "Timeout(connect={}, read={}, write={}, pool={})",
+            "Timeout(connect={}, read={}, write={}, pool={}{total})",
             fmt_seconds(self.connect),
             fmt_seconds(self.read),
             fmt_seconds(self.write),
@@ -228,6 +249,8 @@ impl Timeout {
             .wrapping_add(bits(self.write))
             .wrapping_mul(31)
             .wrapping_add(bits(self.pool))
+            .wrapping_mul(31)
+            .wrapping_add(bits(self.total))
     }
 }
 
@@ -861,6 +884,7 @@ mod tests {
         assert_eq!(t.read, Some(Duration::from_secs(30)));
         assert_eq!(t.write, Some(Duration::from_secs(30)));
         assert_eq!(t.pool, Some(Duration::from_secs(10)));
+        assert_eq!(t.total, None);
         assert_eq!(Timeouts::NONE.connect, None);
     }
 

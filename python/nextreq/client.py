@@ -43,9 +43,12 @@ from ._nextreq import (
     loop_bridge,
     request_target,
 )
+from .breaker import FAILURES as _BREAKER_FAILURES
+from .breaker import CircuitBreaker, CircuitBreakerTypes, coerce_circuit_breaker
 from .cache import STALE_ERROR_STATUSES, Cache, CacheTypes, coerce_cache
 from .downloads import WRITE_BATCH, Download, ProgressCallback
 from .exceptions import (
+    CircuitOpen,
     ClientClosed,
     DecodingError,
     LocalProtocolError,
@@ -53,6 +56,7 @@ from .exceptions import (
     ReadTimeout,
     StreamConsumed,
     TooManyRedirects,
+    TotalTimeout,
     TransportError,
     UnsupportedProtocol,
     WebSocketDisconnect,
@@ -121,11 +125,16 @@ _REDIRECT_STATUSES: Final = frozenset({301, 302, 303, 307, 308})
 _BODY_HEADERS: Final = ("content-length", "content-type", "content-encoding", "transfer-encoding")
 _NON_RETRYABLE: Final = (
     TooManyRedirects,
+    TotalTimeout,
+    CircuitOpen,
     UnsupportedProtocol,
     LocalProtocolError,
     DecodingError,
     WebSocketError,
 )
+
+#: Not retried, but the server gave no answer: a stored response may stand in.
+_NO_ANSWER: Final = (TotalTimeout, CircuitOpen)
 
 # -- types --------------------------------------------------------------------
 
@@ -572,6 +581,7 @@ class _BaseClient:
         raise_for_status: bool,
         retries: RetryTypes,
         rate_limit: RateLimitTypes,
+        circuit_breaker: CircuitBreakerTypes,
         cache: CacheTypes,
         cassette: CassetteTypes,
         on_request: Any,
@@ -600,6 +610,7 @@ class _BaseClient:
         self._raise_for_status = raise_for_status
         self._retry = _coerce_retry(retries)
         self._rate_limit = coerce_rate_limit(rate_limit)
+        self._breaker = coerce_circuit_breaker(circuit_breaker)
         self._cache, self._owns_cache = coerce_cache(cache)
         self._cassette = coerce_cassette(cassette)
         self._on_request: list[Any] = _as_hook_list(on_request)
@@ -641,6 +652,11 @@ class _BaseClient:
     def rate_limit(self) -> RateLimit | None:
         """The :class:`RateLimit` this client observes, if any."""
         return self._rate_limit
+
+    @property
+    def circuit_breaker(self) -> CircuitBreaker | None:
+        """The circuit breaker requests go through, or ``None``."""
+        return self._breaker
 
     @property
     def cache(self) -> Cache | None:
@@ -894,6 +910,7 @@ class _BaseClient:
         redirected.stream = body_stream
         redirected._extensions = request._extensions
         redirected._auth = flow_auth
+        redirected._deadline = request._deadline
         return redirected
 
     def _check_open(self) -> None:
@@ -958,6 +975,39 @@ def _flow_ended_early() -> WebSocketError:
 def _prepared_timeout(request: Request) -> Timeout | None:
     timeout = request.timeout
     return None if isinstance(timeout, _Unset) else timeout
+
+
+def _total_timeout(request: Request) -> TotalTimeout:
+    timeout = request.timeout
+    limit = f" of {timeout.total:.3f}s" if isinstance(timeout, Timeout) and timeout.total else ""
+    return TotalTimeout(
+        f"timed out: the call did not finish within its total timeout{limit}", request=request
+    )
+
+
+def _time_left(request: Request) -> float:
+    """Seconds left of the call's total timeout; raises when there are none."""
+    assert request._deadline is not None
+    left = request._deadline - time.perf_counter()
+    if left <= 0:
+        raise _total_timeout(request)
+    return left
+
+
+def _reserve_in_time(limit: RateLimit, request: Request) -> float:
+    """Book a rate-limit slot that comes up before the call's total timeout."""
+    wait = limit._reserve_within(_time_left(request))
+    if wait is None:
+        # Fail now: waiting for a slot that comes too late helps nobody, and
+        # the slot stays free for a request that can still use it.
+        raise _total_timeout(request)
+    return wait
+
+
+def _no_time_for(request: Request, delay: float) -> bool:
+    """Whether a pause of ``delay`` seconds would use up the call's total timeout."""
+    deadline = request._deadline
+    return deadline is not None and time.perf_counter() + delay >= deadline
 
 
 def _can_resend(request: Request) -> bool:
@@ -1086,6 +1136,7 @@ class Client(_BaseClient):
         headers / params / cookies / auth: defaults merged into every request.
         timeout: a number of seconds, a :class:`Timeout`, or ``None`` to
             disable. Defaults to connect=5, read=30, write=30, pool=10.
+            ``Timeout(total=20)`` also bounds a whole call, retries included.
         follow_redirects: follow up to ``max_redirects`` (10) redirects.
         raise_for_status: raise :class:`HTTPStatusError` on 4xx / 5xx.
         retries: number of retries, or a :class:`RetryPolicy`. Default 0.
@@ -1104,6 +1155,9 @@ class Client(_BaseClient):
             in the URL (e.g. ``/var/run/docker.sock``). Not on Windows.
         rate_limit: requests per second, or a :class:`RateLimit`. Requests
             beyond it wait their turn. Default: no limit.
+        circuit_breaker: ``True`` or a :class:`CircuitBreaker`. Requests to a
+            host that keeps failing raise :class:`CircuitOpen` at once
+            instead of being sent. Default: none.
         cache: ``True`` to reuse responses as their ``Cache-Control`` headers
             allow (kept in memory), a file path to keep them on disk, or a
             :class:`Cache`. Default: no cache.
@@ -1140,6 +1194,7 @@ class Client(_BaseClient):
         keepalive_expiry: float | None = 30.0,
         uds: str | os.PathLike[str] | None = None,
         rate_limit: RateLimitTypes = None,
+        circuit_breaker: CircuitBreakerTypes = None,
         cache: CacheTypes = None,
         cassette: CassetteTypes = None,
         on_request: RequestHook | Iterable[RequestHook] | None = None,
@@ -1168,6 +1223,7 @@ class Client(_BaseClient):
             raise_for_status=raise_for_status,
             retries=retries,
             rate_limit=rate_limit,
+            circuit_breaker=circuit_breaker,
             cache=cache,
             cassette=cassette,
             on_request=on_request,
@@ -1206,11 +1262,14 @@ class Client(_BaseClient):
         tape = self._cassette
         if tape is None and raw is not None:
             tape = _recording.active  # switched on by a `with Cassette(...)` block
+        breaker = self._breaker
         # A response from the cache or from a cassette uses up no rate-limit
-        # slot, so with either of them the wait comes after the lookup.
-        deferred = cache is not None or tape is not None
+        # slot, and neither does a request the circuit breaker refuses: with
+        # any of them the wait comes later, when it is known to be needed.
+        deferred = cache is not None or tape is not None or breaker is not None
+        deadline = request._deadline
         if limit is not None and not deferred:
-            wait = limit.reserve()
+            wait = limit.reserve() if deadline is None else _reserve_in_time(limit, request)
             if wait > 0:
                 _sleep(wait)
         if self._cookies._jar or request._cookie_base is not None:
@@ -1224,15 +1283,21 @@ class Client(_BaseClient):
             plan = cache._plan(request)
             if plan is not None and plan.response is not None:
                 return self._deliver(plan.response)
+        trial = None  # set while the circuit breaker has let the request through
         try:
             replayed = tape._play(request) if tape is not None else None
             if replayed is not None:
                 response = replayed
             else:
                 if deferred and limit is not None:
-                    wait = limit.reserve()
+                    if breaker is not None:
+                        breaker._check(request)  # refused before it takes a slot
+                    wait = limit.reserve() if deadline is None else _reserve_in_time(limit, request)
                     if wait > 0:
                         _sleep(wait)
+                left = None if deadline is None else _time_left(request)
+                if breaker is not None:
+                    trial = breaker._enter(request)
                 if raw is not None:
                     body_stream = request.stream
                     response = Response._from_raw(
@@ -1245,10 +1310,13 @@ class Client(_BaseClient):
                             else body_stream.open(),
                             request.timeout,  # type: ignore[arg-type]
                             stream,
+                            left,
                         ),
                         request,
                     )
                 else:
+                    # A transport cannot be interrupted: the total timeout is
+                    # checked before each exchange (above), not during it.
                     assert self._transport is not None
                     started = time.perf_counter()
                     if request.stream is not None and not getattr(
@@ -1262,17 +1330,28 @@ class Client(_BaseClient):
                         response.read()
                     if response._timings is None:
                         response._timings = (time.perf_counter() - started, None, None, None, None)
+                if trial is not None:
+                    assert breaker is not None
+                    breaker._settle(request, trial, response.status_code in breaker.statuses)
+                    trial = None
                 if tape is not None:
                     if stream:
                         response.read()  # a recording needs the whole body
                     tape._record(request, response)
         except Exception as exc:
+            if trial is not None and isinstance(exc, _BREAKER_FAILURES):
+                assert breaker is not None
+                breaker._settle(request, trial, True)
+                trial = None
             if isinstance(exc, NextReqError) and exc.request is None:
                 exc.request = request
             for error_hook in self._on_error:
                 error_hook(request, exc)
             raise
         finally:
+            if trial is not None:
+                assert breaker is not None
+                breaker._settle(request, trial, None)  # it ended without a verdict on the host
             if plan is not None and plan.added:
                 plan.restore(request)  # also when interrupted: the request may be sent again
         self._store_cookies(request, response)
@@ -1304,6 +1383,7 @@ class Client(_BaseClient):
                 if not current._prepared:
                     current = self._prepare(current)
                     current._auth = None
+                current._deadline = request._deadline
                 response = self._exchange(current, stream)
                 if stream and auth.requires_response_body:
                     response.read()
@@ -1352,6 +1432,9 @@ class Client(_BaseClient):
                     exc.retry_count = attempt  # type: ignore[attr-defined]
                     raise
                 delay = policy.delay(attempt + 1)
+                if _no_time_for(request, delay):
+                    exc.retry_count = attempt  # type: ignore[attr-defined]
+                    raise  # the real failure says more than a timeout would
             else:
                 if (
                     attempt >= limit
@@ -1363,6 +1446,9 @@ class Client(_BaseClient):
                 delay = policy.delay(attempt + 1, response.headers.get("retry-after"))
                 if response.from_cassette:
                     delay = 0.0  # a replayed answer: there is no server to give time to
+                elif _no_time_for(request, delay):
+                    response.retry_count = attempt
+                    return response  # no time for another attempt: this is the answer
                 response.close()
             attempt += 1
             if delay > 0:
@@ -1385,6 +1471,13 @@ class Client(_BaseClient):
         follow = self._follow_redirects if follow_redirects is None else follow_redirects
         policy = self._resolve_policy(retries, request.method)
         cache = self._cache
+        timeout = request.timeout
+        # The total timeout starts here and covers all that this call does.
+        request._deadline = (
+            time.perf_counter() + timeout.total
+            if isinstance(timeout, Timeout) and timeout.total is not None
+            else None
+        )
         try:
             if policy is None:
                 response = self._send_following(request, stream, follow)
@@ -1393,7 +1486,7 @@ class Client(_BaseClient):
         except TransportError as exc:
             # The server cannot be reached: a stored response may stand in.
             stale = None
-            if cache is not None and _is_retryable(exc):
+            if cache is not None and (_is_retryable(exc) or isinstance(exc, _NO_ANSWER)):
                 stale = cache._fallback(exc.request or request)
             if stale is None:
                 raise
@@ -1830,6 +1923,7 @@ class AsyncClient(_BaseClient):
         keepalive_expiry: float | None = 30.0,
         uds: str | os.PathLike[str] | None = None,
         rate_limit: RateLimitTypes = None,
+        circuit_breaker: CircuitBreakerTypes = None,
         cache: CacheTypes = None,
         cassette: CassetteTypes = None,
         on_request: RequestHook | Iterable[RequestHook] | None = None,
@@ -1858,6 +1952,7 @@ class AsyncClient(_BaseClient):
             raise_for_status=raise_for_status,
             retries=retries,
             rate_limit=rate_limit,
+            circuit_breaker=circuit_breaker,
             cache=cache,
             cassette=cassette,
             on_request=on_request,
@@ -1903,11 +1998,14 @@ class AsyncClient(_BaseClient):
         tape = self._cassette
         if tape is None and raw is not None:
             tape = _recording.active  # switched on by a `with Cassette(...)` block
+        breaker = self._breaker
         # A response from the cache or from a cassette uses up no rate-limit
-        # slot, so with either of them the wait comes after the lookup.
-        deferred = cache is not None or tape is not None
+        # slot, and neither does a request the circuit breaker refuses: with
+        # any of them the wait comes later, when it is known to be needed.
+        deferred = cache is not None or tape is not None or breaker is not None
+        deadline = request._deadline
         if limit is not None and not deferred:
-            wait = limit.reserve()
+            wait = limit.reserve() if deadline is None else _reserve_in_time(limit, request)
             if wait > 0:
                 await _asleep(wait)
         if self._cookies._jar or request._cookie_base is not None:
@@ -1923,15 +2021,21 @@ class AsyncClient(_BaseClient):
             plan = cache._plan(request)
             if plan is not None and plan.response is not None:
                 return await self._deliver(plan.response)
+        trial = None  # set while the circuit breaker has let the request through
         try:
             replayed = tape._play(request) if tape is not None else None
             if replayed is not None:
                 response = replayed
             else:
                 if deferred and limit is not None:
-                    wait = limit.reserve()
+                    if breaker is not None:
+                        breaker._check(request)  # refused before it takes a slot
+                    wait = limit.reserve() if deadline is None else _reserve_in_time(limit, request)
                     if wait > 0:
                         await _asleep(wait)
+                left = None if deadline is None else _time_left(request)
+                if breaker is not None:
+                    trial = breaker._enter(request)
                 if raw is not None:
                     loop = _get_running_loop()
                     if loop is not self._loop:
@@ -1948,6 +2052,7 @@ class AsyncClient(_BaseClient):
                             request.content or None,
                             request.timeout,  # type: ignore[arg-type]
                             stream,
+                            left,
                         )
                         try:
                             response = Response._from_raw(await future, request)
@@ -1958,9 +2063,11 @@ class AsyncClient(_BaseClient):
                             raise
                     else:
                         response = await self._exchange_streamed(
-                            raw, loop, future, request, body_stream, stream
+                            raw, loop, future, request, body_stream, stream, left
                         )
                 else:
+                    # A transport is not interrupted: the total timeout is
+                    # checked before each exchange (above), not during it.
                     assert self._transport is not None
                     started = time.perf_counter()
                     if request.stream is not None and not getattr(
@@ -1974,11 +2081,19 @@ class AsyncClient(_BaseClient):
                         await response.aread()
                     if response._timings is None:
                         response._timings = (time.perf_counter() - started, None, None, None, None)
+                if trial is not None:
+                    assert breaker is not None
+                    breaker._settle(request, trial, response.status_code in breaker.statuses)
+                    trial = None
                 if tape is not None:
                     if stream:
                         await response.aread()  # a recording needs the whole body
                     tape._record(request, response)
         except Exception as exc:
+            if trial is not None and isinstance(exc, _BREAKER_FAILURES):
+                assert breaker is not None
+                breaker._settle(request, trial, True)
+                trial = None
             if isinstance(exc, NextReqError) and exc.request is None:
                 exc.request = request
             for error_hook in self._on_error:
@@ -1987,6 +2102,9 @@ class AsyncClient(_BaseClient):
                     await pending
             raise
         finally:
+            if trial is not None:
+                assert breaker is not None
+                breaker._settle(request, trial, None)  # cancelled, or no verdict on the host
             if plan is not None and plan.added:
                 plan.restore(request)  # also when cancelled: the request may be sent again
         self._store_cookies(request, response)
@@ -2018,6 +2136,7 @@ class AsyncClient(_BaseClient):
         request: Request,
         body_stream: RequestStream,
         stream: bool,
+        left: float | None,
     ) -> Response:
         """Send a request whose body is produced while it is in flight."""
         upload = UploadStream()
@@ -2030,6 +2149,7 @@ class AsyncClient(_BaseClient):
             upload,
             request.timeout,  # type: ignore[arg-type]
             stream,
+            left,
         )
         pump = loop.create_task(_pump_upload(body_stream, upload))
         try:
@@ -2066,6 +2186,7 @@ class AsyncClient(_BaseClient):
                 if not current._prepared:
                     current = self._prepare(current)
                     current._auth = None
+                current._deadline = request._deadline
                 response = await self._exchange(current, stream)
                 if stream and auth.requires_response_body:
                     await response.aread()
@@ -2114,6 +2235,9 @@ class AsyncClient(_BaseClient):
                     exc.retry_count = attempt  # type: ignore[attr-defined]
                     raise
                 delay = policy.delay(attempt + 1)
+                if _no_time_for(request, delay):
+                    exc.retry_count = attempt  # type: ignore[attr-defined]
+                    raise  # the real failure says more than a timeout would
             else:
                 if (
                     attempt >= limit
@@ -2125,6 +2249,9 @@ class AsyncClient(_BaseClient):
                 delay = policy.delay(attempt + 1, response.headers.get("retry-after"))
                 if response.from_cassette:
                     delay = 0.0  # a replayed answer: there is no server to give time to
+                elif _no_time_for(request, delay):
+                    response.retry_count = attempt
+                    return response  # no time for another attempt: this is the answer
                 await response.aclose()
             attempt += 1
             if delay > 0:
@@ -2147,6 +2274,13 @@ class AsyncClient(_BaseClient):
         follow = self._follow_redirects if follow_redirects is None else follow_redirects
         policy = self._resolve_policy(retries, request.method)
         cache = self._cache
+        timeout = request.timeout
+        # The total timeout starts here and covers all that this call does.
+        request._deadline = (
+            time.perf_counter() + timeout.total
+            if isinstance(timeout, Timeout) and timeout.total is not None
+            else None
+        )
         try:
             if policy is None:
                 response = await self._send_following(request, stream, follow)
@@ -2155,7 +2289,7 @@ class AsyncClient(_BaseClient):
         except TransportError as exc:
             # The server cannot be reached: a stored response may stand in.
             stale = None
-            if cache is not None and _is_retryable(exc):
+            if cache is not None and (_is_retryable(exc) or isinstance(exc, _NO_ANSWER)):
                 stale = cache._fallback(exc.request or request)
             if stale is None:
                 raise

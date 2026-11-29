@@ -985,6 +985,8 @@ pub struct Prepared {
     request: reqwest::Request,
     timeouts: Timeouts,
     ctx: Arc<RequestCtx>,
+    /// When the caller's total timeout runs out, if it set one.
+    deadline: Option<tokio::time::Instant>,
 }
 
 async fn acquire_slot(
@@ -1105,12 +1107,49 @@ async fn read_body(
 }
 
 /// Run one request. Pure Rust: safe to call from any Tokio worker.
+/// Run one exchange, giving up when the caller's total timeout runs out.
+///
+/// Dropping the exchange cancels it: the connection slot is released and a
+/// request that is still in flight is abandoned. A streamed response is
+/// covered until its headers have arrived; the body is read afterwards.
 pub async fn execute(prepared: Prepared, stream: bool) -> NxResult<RawResponse> {
+    let Some(deadline) = prepared.deadline else {
+        return exchange(prepared, stream).await;
+    };
+    let total = prepared.timeouts.total;
+    match tokio::time::timeout_at(deadline, exchange(prepared, stream)).await {
+        Ok(result) => result,
+        Err(_) => Err(total_timeout_error(total)),
+    }
+}
+
+fn total_timeout_error(total: Option<Duration>) -> NxError {
+    let message = match total {
+        Some(total) => format!(
+            "timed out: the call did not finish within its total timeout of {:.3}s",
+            total.as_secs_f64()
+        ),
+        None => "timed out: the call did not finish within its total timeout".to_owned(),
+    };
+    NxError::new(ErrorKind::TotalTimeout, message)
+}
+
+/// The instant `seconds` from now, or `None` for a value that is no time span.
+fn deadline_in(seconds: f64) -> Option<tokio::time::Instant> {
+    if seconds.is_nan() {
+        return None;
+    }
+    let span = Duration::try_from_secs_f64(seconds.max(0.0)).ok()?;
+    tokio::time::Instant::now().checked_add(span)
+}
+
+async fn exchange(prepared: Prepared, stream: bool) -> NxResult<RawResponse> {
     let Prepared {
         inner,
         request,
         timeouts,
         ctx,
+        deadline: _,
     } = prepared;
     let started = Instant::now();
     let permit = acquire_slot(&inner, timeouts.pool).await?;
@@ -1693,6 +1732,7 @@ impl HttpClient {
         headers: &Bound<'_, PyAny>,
         body: RequestBody,
         timeout: Option<&Bound<'_, Timeout>>,
+        deadline: Option<f64>,
     ) -> PyResult<NxResult<Prepared>> {
         let inner = match self.inner() {
             Ok(inner) => inner,
@@ -1784,6 +1824,7 @@ impl HttpClient {
             request,
             timeouts,
             ctx,
+            deadline: deadline.and_then(deadline_in),
         }))
     }
 }
@@ -1869,9 +1910,12 @@ impl HttpClient {
     /// `body` is `bytes`, or an iterator of `bytes` chunks that is consumed
     /// on the calling thread while the request is sent (a streamed upload).
     ///
+    /// `deadline` is the number of seconds left of the caller's total
+    /// timeout; the request fails with `TotalTimeout` when they run out.
+    ///
     /// Returns `(status, http_version, headers, body, timings)`; `body` is
     /// `bytes`, or a `ResponseStream` when `stream` is true.
-    #[pyo3(signature = (method, url, headers, body = None, timeout = None, stream = false))]
+    #[pyo3(signature = (method, url, headers, body = None, timeout = None, stream = false, deadline = None))]
     #[allow(clippy::too_many_arguments)]
     fn send<'py>(
         &self,
@@ -1882,6 +1926,7 @@ impl HttpClient {
         body: Option<&Bound<'py, PyAny>>,
         timeout: Option<&Bound<'py, Timeout>>,
         stream: bool,
+        deadline: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut upload = None;
         let body = match body {
@@ -1896,7 +1941,7 @@ impl HttpClient {
                 }
             },
         };
-        let prepared = match self.prepare(method, url, headers, body, timeout)? {
+        let prepared = match self.prepare(method, url, headers, body, timeout, deadline)? {
             Ok(prepared) => prepared,
             Err(err) => return Err(err.into_pyerr(py)),
         };
@@ -1923,7 +1968,7 @@ impl HttpClient {
     /// the same tuple `send()` returns, or with the exception. Returns a
     /// handle that can abort the request, e.g. when the awaiting task is
     /// cancelled.
-    #[pyo3(signature = (bridge, future, method, url, headers, body = None, timeout = None, stream = false))]
+    #[pyo3(signature = (bridge, future, method, url, headers, body = None, timeout = None, stream = false, deadline = None))]
     #[allow(clippy::too_many_arguments)]
     fn send_async<'py>(
         &self,
@@ -1936,6 +1981,7 @@ impl HttpClient {
         body: Option<&Bound<'py, PyAny>>,
         timeout: Option<&Bound<'py, Timeout>>,
         stream: bool,
+        deadline: Option<f64>,
     ) -> PyResult<TaskHandle> {
         let body = match body {
             None => RequestBody::Empty,
@@ -1957,7 +2003,7 @@ impl HttpClient {
                 Err(_) => RequestBody::Buffered(body.extract()?),
             },
         };
-        let prepared = match self.prepare(method, url, headers, body, timeout)? {
+        let prepared = match self.prepare(method, url, headers, body, timeout, deadline)? {
             Ok(prepared) => prepared,
             Err(err) => return Err(err.into_pyerr(py)),
         };
@@ -2061,7 +2107,33 @@ mod tests {
             read: read.map(Duration::from_secs),
             write: write.map(Duration::from_secs),
             pool: None,
+            total: None,
         }
+    }
+
+    #[test]
+    fn deadline_in_accepts_only_time_spans() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let now = tokio::time::Instant::now();
+        let later = deadline_in(2.0).unwrap();
+        assert!(later >= now + Duration::from_secs(2));
+        assert!(later <= now + Duration::from_secs(3));
+        // No time left is a deadline that has already passed, not an error.
+        assert!(deadline_in(-1.0).unwrap() <= tokio::time::Instant::now());
+        assert!(deadline_in(f64::NAN).is_none());
+        assert!(deadline_in(f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn total_timeout_error_names_the_limit() {
+        let err = total_timeout_error(Some(Duration::from_millis(1500)));
+        assert_eq!(err.kind, ErrorKind::TotalTimeout);
+        assert!(err.message.contains("1.500s"), "{}", err.message);
+        assert_eq!(total_timeout_error(None).kind, ErrorKind::TotalTimeout);
     }
 
     #[test]

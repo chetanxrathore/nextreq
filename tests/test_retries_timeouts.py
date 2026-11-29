@@ -56,7 +56,7 @@ def test_timeout_rejects_bad_arguments() -> None:
     with pytest.raises(TypeError):
         Timeout(1, 2)  # type: ignore[call-arg]
     with pytest.raises(TypeError):
-        Timeout(total=5)  # type: ignore[call-arg]
+        Timeout(deadline=5)  # type: ignore[call-arg]
     with pytest.raises(TypeError):
         Timeout(1, timeout=2)  # type: ignore[misc]
 

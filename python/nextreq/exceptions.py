@@ -8,7 +8,8 @@
     │   │   ├── ConnectTimeout
     │   │   ├── ReadTimeout
     │   │   ├── WriteTimeout
-    │   │   └── PoolTimeout
+    │   │   ├── PoolTimeout
+    │   │   └── TotalTimeout            (``Timeout(total=...)`` ran out)
     │   ├── NetworkError
     │   │   ├── ConnectError            (also a builtin ``ConnectionError``)
     │   │   ├── ReadError
@@ -20,6 +21,7 @@
     │   ├── UnsupportedProtocol
     │   ├── DecodingError               (corrupt gzip/br/zstd/deflate body)
     │   ├── TooManyRedirects
+    │   ├── CircuitOpen                 (a ``CircuitBreaker`` refused the request)
     │   └── WebSocketError
     │       └── WebSocketDisconnect
     ├── HTTPStatusError                 (4xx / 5xx with ``raise_for_status``)
@@ -43,6 +45,7 @@ if TYPE_CHECKING:
     from .models import Request, Response
 
 __all__ = [
+    "CircuitOpen",
     "ClientClosed",
     "ConnectError",
     "ConnectTimeout",
@@ -65,6 +68,7 @@ __all__ = [
     "StreamError",
     "TimeoutException",
     "TooManyRedirects",
+    "TotalTimeout",
     "TransportError",
     "UnsupportedProtocol",
     "WebSocketDisconnect",
@@ -118,6 +122,15 @@ class PoolTimeout(TimeoutException):
     """No connection slot became free within the pool timeout."""
 
 
+class TotalTimeout(TimeoutException):
+    """The call did not finish within ``Timeout(total=...)``.
+
+    The total timeout covers everything one call does: waiting for a rate
+    limit, every attempt, redirect and authentication round trip, and the
+    pauses between retries. It is never retried.
+    """
+
+
 class NetworkError(TransportError):
     """A network-level failure while talking to the server."""
 
@@ -160,6 +173,30 @@ class DecodingError(TransportError):
 
 class TooManyRedirects(TransportError):
     """The redirect limit was exceeded."""
+
+
+class CircuitOpen(TransportError):
+    """A :class:`~nextreq.CircuitBreaker` refused the request: its host keeps failing.
+
+    Nothing was sent. It is never retried.
+
+    Attributes:
+        origin: the host the circuit belongs to, e.g. ``https://api.example.com``.
+        retry_after: seconds until the host is tried again; ``0.0`` while
+            another request is trying it.
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        request: Request | None = None,
+        origin: str = "",
+        retry_after: float = 0.0,
+    ) -> None:
+        super().__init__(message, request=request)
+        self.origin = origin
+        self.retry_after = retry_after
 
 
 class WebSocketError(TransportError):

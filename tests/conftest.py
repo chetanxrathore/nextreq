@@ -92,6 +92,8 @@ class LiveServer:
         #: every request for it.
         self.document_version = 1
         self.document_requests: list[dict[str, str]] = []
+        #: Seconds the document takes to answer (a server that has become slow).
+        self.document_delay = 0.0
         #: Path of the Unix domain socket the server also listens on.
         self.uds: str | None = None
         self._uds_dir: str | None = None
@@ -152,6 +154,7 @@ class LiveServer:
         self.file_requests.clear()
         self.document_version = 1
         self.document_requests.clear()
+        self.document_delay = 0.0
 
     # -- application ------------------------------------------------------
 
@@ -282,6 +285,8 @@ class LiveServer:
         """
         query = request.query
         self.document_requests.append({k.lower(): v for k, v in request.headers.items()})
+        if self.document_delay:
+            await asyncio.sleep(self.document_delay)
         if request.method != "GET":
             self.document_version += 1
             return web.json_response({"version": self.document_version})
@@ -389,6 +394,8 @@ class LiveServer:
 
     async def redirect_to(self, request: web.Request) -> web.Response:
         status = int(request.query.get("status", "302"))
+        if "delay" in request.query:
+            await asyncio.sleep(float(request.query["delay"]))
         return web.Response(status=status, headers={"Location": request.query["url"]})
 
     async def cookies_set(self, request: web.Request) -> web.Response:

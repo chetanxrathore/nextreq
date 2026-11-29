@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.7.0 - 2026-11-29
+
+### Added
+
+- **A time limit for a whole call.** `Timeout(total=20)` bounds everything one call
+  does: waiting for a rate-limit slot and for a free connection, every attempt,
+  redirect and authentication round trip, the pauses between retries, and reading
+  the body. When the time runs out the call raises `TotalTimeout`, a
+  `TimeoutException`.
+  - A retry whose pause does not fit into the time left is not started; the call
+    returns the last response or raises the last error at once.
+  - A request that would have to wait for its rate-limit slot longer than the time
+    left fails at once and does not use the slot.
+  - With `Cache(stale_if_error=...)` a stored response stands in when the time runs
+    out.
+  - `total` is off unless it is given; `Timeout(10)` still sets the four phases only.
+    For a streamed response it covers the time until the headers arrive.
+- **Circuit breaker.** `Client(circuit_breaker=CircuitBreaker(failures=5, reset_after=30))`,
+  or `circuit_breaker=True`, on either client. After that many failures in a row,
+  requests to the host raise `CircuitOpen` at once instead of being sent. After
+  `reset_after` seconds one request tries the host and closes the circuit if it
+  succeeds.
+  - Connection errors, timeouts and responses with status 500, 502, 503 or 504
+    count as failures (`statuses=` changes the list). Every host has its own circuit.
+  - `breaker.state(url)`, `breaker.reset()`, and `on_change=` for logging or metrics.
+  - One breaker can be shared by several clients, sync or async, and by threads.
+  - A refused request takes no rate-limit slot, is not retried, and is answered from
+    the cache when `stale_if_error` allows it.
+- `Timeout.total`, and `CircuitOpen.origin` and `CircuitOpen.retry_after`.
+
 ## 0.6.0 - 2026-11-28
 
 ### Added

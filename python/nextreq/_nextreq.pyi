@@ -20,7 +20,11 @@ WebSocketMessage = tuple[int, str | bytes, int]
 
 @final
 class Timeout:
-    """Granular request timeouts, in seconds (``None`` disables a phase)."""
+    """Granular request timeouts, in seconds (``None`` disables a phase).
+
+    ``total`` bounds a whole call - every attempt, redirect and wait - and is
+    off unless it is given; a bare number sets the four phases only.
+    """
 
     def __init__(
         self,
@@ -30,6 +34,7 @@ class Timeout:
         read: float | None = ...,
         write: float | None = ...,
         pool: float | None = ...,
+        total: float | None = ...,
     ) -> None: ...
     @property
     def connect(self) -> float | None: ...
@@ -39,6 +44,8 @@ class Timeout:
     def write(self) -> float | None: ...
     @property
     def pool(self) -> float | None: ...
+    @property
+    def total(self) -> float | None: ...
     def as_tuple(self) -> tuple[float | None, float | None, float | None, float | None]: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
@@ -239,7 +246,9 @@ class HttpClient:
         body: bytes | Iterator[bytes] | None = None,
         timeout: Timeout | None = None,
         stream: bool = False,
-    ) -> RawResponse: ...
+        deadline: float | None = None,
+    ) -> RawResponse:
+        """Perform one request; ``deadline`` is the seconds left of a total timeout."""
     def send_async(
         self,
         bridge: LoopBridge,
@@ -250,6 +259,7 @@ class HttpClient:
         body: bytes | UploadStream | None = None,
         timeout: Timeout | None = None,
         stream: bool = False,
+        deadline: float | None = None,
     ) -> TaskHandle:
         """Run the request on the Tokio runtime and resolve ``future`` with the result."""
     def ws_connect(

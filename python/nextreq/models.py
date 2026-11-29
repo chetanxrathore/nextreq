@@ -1084,6 +1084,7 @@ class Request:
     __slots__ = (
         "_auth",
         "_cookie_base",
+        "_deadline",
         "_extensions",
         "_prepared",
         "content",
@@ -1133,6 +1134,8 @@ class Request:
         self._prepared: bool = False
         #: An auth object whose flow needs to see responses (set by the client).
         self._auth: Any = None
+        #: When the call's total timeout runs out, on the ``perf_counter`` clock.
+        self._deadline: float | None = None
 
     @classmethod
     def _build(
@@ -1156,6 +1159,7 @@ class Request:
         self._extensions = None
         self._prepared = True
         self._auth = None
+        self._deadline = None
         return self
 
     def read(self) -> bytes:

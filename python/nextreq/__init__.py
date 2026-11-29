@@ -21,6 +21,7 @@ import os as _os
 
 from . import _nextreq
 from ._nextreq import HTTP3_ENABLED, RetryPolicy, Timeout, parse_retry_after
+from .breaker import CircuitBreaker
 from .cache import Cache
 from .client import (
     AsyncClient,
@@ -46,6 +47,7 @@ from .client import (
     stream,
 )
 from .exceptions import (
+    CircuitOpen,
     ClientClosed,
     ConnectError,
     ConnectTimeout,
@@ -68,6 +70,7 @@ from .exceptions import (
     StreamError,
     TimeoutException,
     TooManyRedirects,
+    TotalTimeout,
     TransportError,
     UnsupportedProtocol,
     WebSocketDisconnect,
@@ -100,6 +103,8 @@ __all__ = [
     "Cache",
     "Cassette",
     "CassetteMiss",
+    "CircuitBreaker",
+    "CircuitOpen",
     "Client",
     "ClientClosed",
     "ConnectError",
@@ -137,6 +142,7 @@ __all__ = [
     "Timeout",
     "TimeoutException",
     "TooManyRedirects",
+    "TotalTimeout",
     "Transport",
     "TransportError",
     "UnsupportedProtocol",

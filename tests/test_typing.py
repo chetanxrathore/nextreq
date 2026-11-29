@@ -13,7 +13,7 @@ import dataclasses
 import pathlib
 import sys
 from collections.abc import AsyncIterator, Iterator
-from typing import Any
+from typing import Any, Literal
 
 import pydantic
 
@@ -166,6 +166,8 @@ def test_config_types() -> None:
     timeout = Timeout(5, connect=1.0)
     assert_type(timeout, Timeout)
     assert_type(timeout.connect, float | None)
+    assert_type(Timeout(total=20).total, float | None)
+    assert_type(Timeout(timeout, total=None), Timeout)
     policy = RetryPolicy(3, retry_statuses={429, 503}, jitter=0.5)
     assert_type(policy.max_attempts, int)
     assert_type(policy.retry_statuses, frozenset[int])
@@ -271,11 +273,28 @@ def _static_only(engine: HttpClient, stream: ResponseStream, ws: WebSocket) -> N
     assert_type(tape.interactions, list[dict[str, Any]])
     with tape as entered:
         assert_type(entered, nextreq.Cassette)
+    breaker = nextreq.CircuitBreaker(
+        3,
+        reset_after=10,
+        statuses={500, 503},
+        on_change=lambda origin, state: print(origin.upper(), state),
+    )
+    assert_type(breaker.failures, int)
+    assert_type(breaker.reset_after, float)
+    assert_type(breaker.statuses, frozenset[int])
+    assert_type(breaker.state("https://example.com"), Literal["closed", "open", "half-open"])
+    assert_type(Client(circuit_breaker=breaker).circuit_breaker, nextreq.CircuitBreaker | None)
+    assert_type(AsyncClient(circuit_breaker=True).circuit_breaker, nextreq.CircuitBreaker | None)
+    refused = nextreq.CircuitOpen("refused", origin="https://example.com", retry_after=1.5)
+    assert_type((refused.origin, refused.retry_after), tuple[str, float])
 
     # Each of these must be a type error.
     Client(rate_limit="fast")  # type: ignore[arg-type]
     Client(cache=5.0)  # type: ignore[arg-type]
     Client(cassette=5)  # type: ignore[arg-type]
+    Client(circuit_breaker="strict")  # type: ignore[arg-type]
+    nextreq.CircuitBreaker(failures="five")  # type: ignore[arg-type]
+    Timeout(total="soon")  # type: ignore[arg-type]
     nextreq.Cassette("tape.json", mode="rewind")  # type: ignore[arg-type]
     nextreq.Cache(max_size="1GB")  # type: ignore[arg-type]
     Client().paginate("https://example.com", max_pages="all")  # type: ignore[arg-type]

@@ -33,7 +33,8 @@ print(r.json(), r.http_version, r.elapsed.total)
   (mypy/pyright) and at runtime (Pydantic v2, dataclasses or msgspec).
 - **Safe by default.** Timeouts on every phase, TLS verification, bounded
   redirects, credentials dropped on cross-origin redirects.
-- **Resilient.** Built-in retries with exponential backoff, jitter and `Retry-After`.
+- **Resilient.** Built-in retries with exponential backoff, jitter and `Retry-After`,
+  one time limit for a whole call, and a circuit breaker for hosts that are down.
 - **Made for real APIs.** Client-side rate limits, `paginate()`, JSON Lines, and
   downloads that resume where a broken connection stopped.
 - **Realtime.** WHATWG-compliant SSE parser in Rust, WebSockets (sync and async, with
@@ -218,6 +219,25 @@ Each phase raises its own exception - `ConnectTimeout`, `ReadTimeout`, `WriteTim
 `PoolTimeout` - all of which are also the builtin `TimeoutError`. The read timeout
 applies to each read, not to the whole response, so long downloads are not cut off.
 
+The phase timeouts start again with every attempt, so a call that retries can take
+far longer than any of them. `total` bounds the whole call:
+
+```python
+client = nextreq.Client(retries=3, timeout=nextreq.Timeout(total=20))
+client.get("/report")            # a response or an exception within 20 seconds
+```
+
+The 20 seconds cover everything the call does: waiting for a rate-limit slot and for
+a free connection, every attempt, redirect and authentication round trip, the pauses
+between retries, and reading the body. When they run out the call raises
+`TotalTimeout`. A retry whose pause does not fit into the time that is left is not
+started: the call returns the last response, or raises the last error, at once, which
+says more than a timeout would.
+
+`total` is off unless you give it, and a bare number (`timeout=10`) sets the four
+phases only. For a streamed response (`stream()`, `download()`) it covers the time
+until the headers arrive; the body is then bounded by `read`.
+
 ### Retries
 
 ```python
@@ -334,8 +354,40 @@ every `per / rate` seconds), so the limit holds over any window, not only on ave
 `burst` lets that many leave back to back after an idle period. Every request that
 reaches the server counts, including retries and redirects. One `RateLimit` object can
 be given to several clients, sync or async, in any number of threads, and they then
-share one budget. The wait is not part of the request's timeout, and WebSocket
-handshakes are not counted.
+share one budget. The wait is not part of the phase timeouts but does count against
+`Timeout(total=...)`: a request whose slot would come too late fails at once and
+leaves the slot free. WebSocket handshakes are not counted.
+
+### Circuit breaker
+
+Stop sending requests to a host that is down, instead of waiting for a timeout every
+time:
+
+```python
+breaker = nextreq.CircuitBreaker(failures=5, reset_after=30)
+client = nextreq.Client(circuit_breaker=breaker)        # or circuit_breaker=True
+
+try:
+    client.get("https://api.example.com/users")
+except nextreq.CircuitOpen as exc:
+    print(exc.origin, exc.retry_after)                  # https://api.example.com 27.4
+```
+
+After five failures in a row the circuit for that host opens: requests to it raise
+`CircuitOpen` at once, without using the network. After 30 seconds one request is let
+through to try the host. If it succeeds the circuit closes; if it fails the circuit
+stays open for another 30 seconds.
+
+A failure is a connection that could not be made or broke, a timeout, or a response
+with status 500, 502, 503 or 504 (`statuses=` changes the list). Any other response is
+a success and starts the count again. Every host (scheme, name and port) has a circuit
+of its own, and every request that is sent counts, retries included.
+
+One `CircuitBreaker` can be given to several clients, sync or async, and they then
+share what they learn. `breaker.state(url)` returns `"closed"`, `"open"` or
+`"half-open"`, `breaker.reset()` closes every circuit, and `on_change=` is called with
+`(origin, state)` at each change. With `Cache(stale_if_error=...)` a stored response
+stands in for a refused request. WebSocket handshakes do not go through the breaker.
 
 ### Caching
 
@@ -535,9 +587,11 @@ propagates trace context with no dependency at all.
 ```
 NextReqError
 ├── TransportError
-│   ├── TimeoutException  → ConnectTimeout, ReadTimeout, WriteTimeout, PoolTimeout
+│   ├── TimeoutException  → ConnectTimeout, ReadTimeout, WriteTimeout, PoolTimeout,
+│   │                       TotalTimeout
 │   ├── NetworkError      → ConnectError, ReadError, WriteError
 │   ├── ProxyError, ProtocolError, UnsupportedProtocol, DecodingError, TooManyRedirects
+│   ├── CircuitOpen       (a CircuitBreaker refused the request; nothing was sent)
 │   └── WebSocketError    → WebSocketDisconnect
 ├── HTTPStatusError       (response.raise_for_status() / raise_for_status=True)
 ├── DecodeError           (typed parsing failed; has .status_code, .url, .errors)
@@ -623,6 +677,7 @@ dominates and the gaps narrow. What stays is the lower CPU cost per request.
 | HTTP/2 | ✅ default | — | ✅ opt-in extra | — |
 | HTTP/3 | opt-in build | — | — | — |
 | Timeouts by default | ✅ 5/30/30/10 s | — none | ✅ 5 s | ✅ 300 s total |
+| One time limit for a whole call | ✅ `Timeout(total=)` | — | — | ✅ `total` |
 | Built-in retries + `Retry-After` | ✅ | via urllib3 adapter | connect only | — |
 | Typed responses (`model=`) | ✅ | — | — | — |
 | Fully typed API + stubs | ✅ | third-party stubs | ✅ | ✅ |
@@ -630,6 +685,7 @@ dominates and the gaps narrow. What stays is the lower CPU cost per request.
 | WebSockets | ✅ sync + async | — | extra package | ✅ async |
 | Bounded-concurrency `gather()` | ✅ | — | — | — |
 | Client-side rate limiting | ✅ | — | — | — |
+| Circuit breaker | ✅ | extra package | extra package | extra package |
 | HTTP caching (RFC 9111) | ✅ memory or file | extra package | extra package | extra package |
 | Pagination | ✅ `paginate()` | `links` only | `links` only | `links` only |
 | Resumable downloads to a file | ✅ | — | — | — |
@@ -739,7 +795,9 @@ with ThreadPoolExecutor(max_workers=20) as pool:
   previous ones.
 - **Timeouts** are enforced per request in Rust: pool (semaphore), connect (a
   connector layer covering DNS + TCP + TLS), write (upload progress) and read
-  (headers, then each body chunk).
+  (headers, then each body chunk). The total timeout is counted in Python, which
+  passes what is left of it with each request; Rust then drops the request when
+  that runs out.
 - **Free-threading:** the extension declares itself safe without the GIL; every
   exposed class is frozen and guards its state with Rust synchronisation. Wheels
   target abi3 (CPython 3.10+) and, from 3.15, abi3t (PEP 803).
@@ -763,6 +821,14 @@ Known gaps, in rough priority order:
 - **After `fork()`**, responses and WebSockets that were open in the parent cannot be
   used in the child, and forking while another thread is in the middle of a request
   is not supported (CPython itself warns about forking a multi-threaded process).
+- **The total timeout does not cover a streamed body.** With `stream()`,
+  `stream=True` and `download()` it ends when the response headers arrive. A custom
+  transport (`MockTransport`, `app=`) is not interrupted either: the time is checked
+  before each exchange, not during it. WebSocket handshakes are bounded by `connect`
+  and `read` only.
+- **The circuit breaker counts failures in a row**, not a failure rate, and its state
+  lives in the process: it is not shared between worker processes and starts closed
+  after a restart.
 - **The Public Suffix List is compiled in**, so it is as fresh as the release.
 - **Cassettes record HTTP exchanges only**, not WebSockets. While recording, a
   streamed response is read to its end before it is handed out, so an endless stream

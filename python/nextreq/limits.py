@@ -60,6 +60,20 @@ class RateLimit:
             self._slot = max(self._slot, now) + self._interval
         return start - now
 
+    def _reserve_within(self, limit: float) -> float | None:
+        """Like :meth:`reserve`, but book nothing if the wait would exceed ``limit``.
+
+        Returns ``None`` in that case, so that a request which has no time
+        left to wait does not use up a slot.
+        """
+        with self._lock:
+            now = time.perf_counter()
+            start = max(now, self._slot - self._tolerance)
+            if start - now >= limit:
+                return None
+            self._slot = max(self._slot, now) + self._interval
+        return start - now
+
     def __repr__(self) -> str:
         burst = f", burst={self.burst}" if self.burst != 1 else ""
         return f"RateLimit({self.rate:g}, per={self.per:g}{burst})"
